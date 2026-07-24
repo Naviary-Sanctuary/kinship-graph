@@ -1,0 +1,51 @@
+name: Feature request
+description: Propose a concrete renderer, layout, accessibility, or interoperability improvement.
+title: '[Feature]: '
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Explain the user problem before proposing an API. kinship-graph owns projection,
+        deterministic layout, SVG rendering, and interaction; pedigree topology belongs in kinship.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and discussions for this request.
+          required: true
+        - label: The request is about graph presentation rather than pedigree topology inference.
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: User problem
+      description: Describe who is affected and what they cannot accomplish today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Describe observable behavior without requiring a specific implementation.
+    validations:
+      required: true
+
+  - type: textarea
+    id: contract
+    attributes:
+      label: Contract impact
+      description: Note public API, accessibility, rendering-budget, browser, or package compatibility implications.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Explain current workarounds and why they are insufficient.

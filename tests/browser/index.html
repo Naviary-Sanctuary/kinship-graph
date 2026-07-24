@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>kinship-graph browser smoke</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: ui-sans-serif, system-ui, sans-serif;
+      }
+
+      body {
+        margin: 0;
+        padding: 24px;
+        background: #f7faf8;
+      }
+
+      .graph-host {
+        width: 720px;
+        min-height: 640px;
+        margin-block-end: 24px;
+        border: 1px solid #cad8d3;
+      }
+
+      #secondary {
+        width: 420px;
+      }
+
+      #navigation {
+        width: 720px;
+      }
+
+      [data-owner-content] {
+        display: block;
+        padding: 4px 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div id="primary" class="graph-host">
+        <span data-owner-content="primary">Host-owned primary content</span>
+      </div>
+      <div id="secondary" class="graph-host">
+        <span data-owner-content="secondary">Host-owned secondary content</span>
+      </div>
+      <div id="navigation" class="graph-host">
+        <span data-owner-content="navigation">Host-owned navigation content</span>
+      </div>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

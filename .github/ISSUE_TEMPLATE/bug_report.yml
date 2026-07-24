@@ -1,0 +1,79 @@
+name: Bug report
+description: Report a reproducible renderer, layout, interaction, or package defect.
+title: '[Bug]: '
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve kinship-graph. Use synthetic pedigree data only.
+        Please report security vulnerabilities through the private advisory link.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for this problem.
+          required: true
+        - label: This report contains no real owner, customer, clinical, or animal identity data.
+          required: true
+        - label: This is not an undisclosed security vulnerability.
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: kinship-graph version
+      placeholder: 0.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include browser or Node.js, operating system, D3, and package manager versions.
+      placeholder: Chromium 145, macOS 15, D3 7.9.0, Bun 1.3.14
+    validations:
+      required: true
+
+  - type: input
+    id: graph-size
+    attributes:
+      label: Graph contract and size
+      description: Include schemaVersion and projected node/edge counts.
+      placeholder: schemaVersion 1, 120 nodes, 180 edges
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal synthetic reproduction
+      description: Provide the smallest input and code that reproduces the problem.
+      render: ts
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the full error code and message when available.
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Add screenshots, accessibility details, or package-consumer configuration when relevant.

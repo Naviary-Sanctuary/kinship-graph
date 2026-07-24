@@ -1,0 +1,10 @@
+/node_modules/
+/dist/
+/.browser-dist/
+/.playwright-cli/
+/.playwright-mcp/
+/coverage/
+/output/
+/example/
+*.tgz
+.DS_Store

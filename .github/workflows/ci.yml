@@ -1,0 +1,234 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflow:
+    name: GitHub Actions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Lint workflows
+        uses: raven-actions/actionlint@205b530c5d9fa8f44ae9ed59f341a0db994aa6f8 # v2.1.2
+        with:
+          version: 1.7.12
+
+  source:
+    name: Bun ${{ matrix.bun-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        bun-version:
+          - 1.2.0
+          - 1.3.14
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ matrix.bun-version }}
+
+      - name: Install frozen dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run source gate
+        run: bun run check
+
+  node:
+    name: Node.js ${{ matrix.node-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version:
+          - '20.19'
+          - '22'
+          - '24'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+
+      - name: Install frozen dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build package
+        run: bun run build
+
+      - name: Run Node.js smoke
+        run: bun run test:node
+
+  browser:
+    name: Chromium
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+
+      - name: Install frozen dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Chromium
+        run: ./node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Run real-browser smoke
+        run: bun run test:browser
+
+  package:
+    name: Packed artifact
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+
+      - name: Install frozen dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Chromium
+        run: ./node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Verify local example exclusion
+        run: |
+          git check-ignore --quiet example/package.json
+          test -z "$(git ls-files -- 'example/**')"
+
+      - name: Pack clean artifact
+        run: |
+          mkdir -p example /tmp/kinship-graph-package
+          touch example/PUBLISH_SENTINEL
+          npm pack --json --pack-destination /tmp/kinship-graph-package > /tmp/kinship-graph-package/pack.json
+          node .github/package-smoke/assert-package.mjs /tmp/kinship-graph-package/pack.json
+
+      - name: Install packed artifact and D3 peer
+        run: |
+          mkdir -p /tmp/kinship-graph-package-consumer
+          cp .github/package-smoke/package.json /tmp/kinship-graph-package-consumer/package.json
+          npm install --ignore-scripts --strict-peer-deps --prefix /tmp/kinship-graph-package-consumer d3@7.9.0 /tmp/kinship-graph-package/*.tgz
+          cp .github/package-smoke/consumer.mts /tmp/kinship-graph-package-consumer/consumer.mts
+          cp .github/package-smoke/headless.mts /tmp/kinship-graph-package-consumer/headless.mts
+          cp .github/package-smoke/runtime.mjs /tmp/kinship-graph-package-consumer/runtime.mjs
+          cp -R .github/package-smoke/browser /tmp/kinship-graph-package-consumer/browser
+          cp -R /tmp/kinship-graph-package-consumer/node_modules/@naviary-sanctuary/kinship-graph /tmp/kinship-graph-package-consumer/package-copy
+
+      - name: Verify one compatible D3 peer
+        run: npm ls --prefix /tmp/kinship-graph-package-consumer d3
+
+      - name: Typecheck packed artifact with NodeNext resolution
+        working-directory: /tmp/kinship-graph-package-consumer
+        run: >-
+          ${{ github.workspace }}/node_modules/.bin/tsc
+          --noEmit
+          --strict
+          --skipLibCheck false
+          --target ES2023
+          --lib ES2023,DOM,DOM.Iterable
+          --module NodeNext
+          --moduleResolution NodeNext
+          consumer.mts
+
+      - name: Typecheck packed artifact with bundler resolution
+        working-directory: /tmp/kinship-graph-package-consumer
+        run: >-
+          ${{ github.workspace }}/node_modules/.bin/tsc
+          --noEmit
+          --strict
+          --skipLibCheck false
+          --target ES2023
+          --lib ES2023,DOM,DOM.Iterable
+          --module Preserve
+          --moduleResolution Bundler
+          consumer.mts
+
+      - name: Typecheck DOM-free layout entrypoint
+        working-directory: /tmp/kinship-graph-package-consumer
+        run: >-
+          ${{ github.workspace }}/node_modules/.bin/tsc
+          --noEmit
+          --strict
+          --skipLibCheck false
+          --target ES2023
+          --lib ES2023
+          --module NodeNext
+          --moduleResolution NodeNext
+          headless.mts
+
+      - name: Consume packed artifact in Node.js
+        working-directory: /tmp/kinship-graph-package-consumer
+        run: node runtime.mjs
+
+      - name: Bundle packed artifact with Vite
+        working-directory: /tmp/kinship-graph-package-consumer
+        run: >-
+          ${{ github.workspace }}/node_modules/.bin/vite
+          build
+          browser
+          --outDir ../browser-dist
+          --emptyOutDir
+
+      - name: Run packed artifact in Chromium
+        run: node .github/package-smoke/packed-browser-smoke.mjs /tmp/kinship-graph-package-consumer/browser-dist
