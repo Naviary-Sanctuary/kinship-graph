@@ -30,7 +30,7 @@ must not import from it.
 - Use `individualId` for presentation joins and focus selection.
 - Keep focus depth defined as biological parent/child hops.
 - Do not add depth or lateral focus options that work without `focusId`.
-- Preserve unresolved individuals and missing-parent family stubs.
+- Preserve unresolved individuals and direct single-parent lineage connectors.
 - Do not use locale collation, randomness, or DOM text measurement for layout.
 - Keep custom DOM callbacks idempotent across repeated renders.
 - Preserve cleanup, runtime validation, view budgets, keyboard access, visible
@@ -69,11 +69,11 @@ Behavior changes require the smallest tests that cover:
 - cleanup or repeated-render behavior when DOM state is affected.
 
 Projection changes should cover ancestors, descendants, Pair-only partners,
-known siblings across separate one-parent families, unresolved focus nodes, and
+siblings with a visible shared-parent connector, unresolved focus nodes, and
 multiple source components. Layout changes should cover deterministic geometry,
-partner alignment, missing-parent families, edge routing, and large but bounded
-views. Accessibility changes should be exercised with the keyboard and the
-browser smoke suite.
+external-partner alignment, multi-partner families, missing-parent families,
+continuous family connectors, and large but bounded views. Accessibility
+changes should be exercised with the keyboard and the browser smoke suite.
 
 ## Pull requests
 

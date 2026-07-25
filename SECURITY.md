@@ -35,8 +35,8 @@ The package:
 - does not evaluate dynamic code;
 - renders default labels and descriptions with text APIs rather than HTML;
 - limits selected topology to 2,000 nodes and 6,000 edges by default;
-- releases renderer-namespaced listeners and bound data before keyed exits,
-  failed-render recovery replacements, and `destroy()` removal; and
+- removes no-longer-visible renderer elements during keyed updates and releases
+  renderer-namespaced listeners and bound data during `destroy()`; and
 - releases owned SVG, observer, layout, and presentation references through
   `destroy()`.
 

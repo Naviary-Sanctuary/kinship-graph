@@ -85,12 +85,14 @@ export interface KinshipGraphRenderInput<TIndividual extends KinshipGraphIndivid
   readonly depth?: number;
   /**
    * Includes direct partners as same-generation visual context without
-   * expanding through their other relatives. Defaults to true.
+   * expanding through their other relatives. Defaults to true in a
+   * depth-limited focus view and requires depth.
    */
   readonly includePartners?: boolean;
   /**
    * Includes the focus individual's known siblings as same-generation visual
-   * context without recursively expanding their descendants. Defaults to true.
+   * context without recursively expanding their descendants. Defaults to true
+   * in a depth-limited focus view and requires depth.
    */
   readonly includeSiblings?: boolean;
 }
@@ -107,6 +109,10 @@ export interface KinshipGraphLayoutIndividual {
   readonly node: KinshipGraphIndividualNode;
   readonly sourceComponentId: ComponentId;
   readonly relation: KinshipGraphRelation;
+  /**
+   * Visual generation relative to focus. This is occurrence-specific when one
+   * biological individual must appear in more than one generation.
+   */
   readonly generationOffset: number | null;
   readonly focused: boolean;
   readonly x: number;

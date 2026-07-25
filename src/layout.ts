@@ -52,16 +52,36 @@ interface KinshipGraphProjection {
   readonly relations: ReadonlyMap<GraphNodeId, KinshipGraphRelation>;
   readonly generationOffsets: ReadonlyMap<GraphNodeId, number>;
   readonly focusNodeId: GraphNodeId | null;
+  readonly normalizeToFocusGeneration: boolean;
 }
 
 interface KinshipGraphComponentDraft {
   readonly component: KinshipGraphComponent;
   readonly width: number;
   readonly height: number;
-  readonly individualPositions: ReadonlyMap<GraphNodeId, { readonly x: number; readonly y: number }>;
-  readonly familyPositions: ReadonlyMap<GraphNodeId, { readonly x: number; readonly y: number }>;
-  readonly edges: readonly KinshipGraphEdge[];
-  readonly edgePointsById: ReadonlyMap<string, readonly { readonly x: number; readonly y: number }[]>;
+  readonly individuals: readonly {
+    readonly occurrenceId: string;
+    readonly nodeId: GraphNodeId;
+    readonly canonical: boolean;
+    readonly rank: number;
+    readonly x: number;
+    readonly y: number;
+  }[];
+  readonly families: readonly {
+    readonly occurrenceId: string;
+    readonly nodeId: GraphNodeId;
+    readonly partnerOccurrenceIds: readonly string[];
+    readonly childOccurrenceIds: readonly string[];
+    readonly x: number;
+    readonly y: number;
+  }[];
+  readonly edges: readonly {
+    readonly occurrenceId: string;
+    readonly edge: KinshipGraphEdge;
+    readonly sourceOccurrenceId: string;
+    readonly targetOccurrenceId: string;
+    readonly points: readonly { readonly x: number; readonly y: number }[];
+  }[];
 }
 
 interface KinshipGraphNodeCandidate {
@@ -127,12 +147,12 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
     if (typeof options !== 'object' || options === null || Array.isArray(options)) {
       throw new KinshipGraphError('INVALID_OPTIONS', 'options must be an object when supplied.');
     }
-    const nodeWidth = options.nodeWidth ?? 144;
-    const nodeHeight = options.nodeHeight ?? 148;
-    const horizontalGap = options.horizontalGap ?? 48;
-    const generationGap = options.generationGap ?? 104;
-    const componentGap = options.componentGap ?? 120;
-    const padding = options.padding ?? 56;
+    const nodeWidth = options.nodeWidth ?? 112;
+    const nodeHeight = options.nodeHeight ?? 144;
+    const horizontalGap = options.horizontalGap ?? 52;
+    const generationGap = options.generationGap ?? 60;
+    const componentGap = options.componentGap ?? 96;
+    const padding = options.padding ?? 48;
     const maxVisibleNodes = options.maxVisibleNodes ?? 2_000;
     const maxVisibleEdges = options.maxVisibleEdges ?? 6_000;
 
@@ -232,9 +252,24 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
       .map((component) =>
         this.#layoutComponent(validated, projection, component, selectedEdgesByComponentId.get(component.id) ?? []),
       );
+    const visibleOccurrenceNodeCount = componentDrafts.reduce(
+      (count, draft) => count + draft.individuals.length + draft.families.length,
+      0,
+    );
+    if (visibleOccurrenceNodeCount > this.#settings.maxVisibleNodes) {
+      throw new KinshipGraphError(
+        'VIEW_LIMIT_EXCEEDED',
+        `The projected graph contains ${visibleOccurrenceNodeCount} visible occurrences; the configured limit is ${this.#settings.maxVisibleNodes}.`,
+        {
+          actual: visibleOccurrenceNodeCount,
+          limit: this.#settings.maxVisibleNodes,
+          kind: 'nodes',
+        },
+      );
+    }
     const width = componentDrafts.reduce(
       (maximum, component) => Math.max(maximum, component.width),
-      this.#settings.padding * 2,
+      Math.max(this.#settings.padding * 2, this.#settings.nodeWidth),
     );
     let verticalOffset = 0;
     const individuals: KinshipGraphLayoutIndividual[] = [];
@@ -247,81 +282,92 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
       const individualOccurrenceIds: string[] = [];
       const familyOccurrenceIds: string[] = [];
       const edgeOccurrenceIds: string[] = [];
-      const finalIndividualById = new Map<GraphNodeId, KinshipGraphLayoutIndividual>();
-      const finalFamilyById = new Map<GraphNodeId, KinshipGraphLayoutFamily>();
+      const individualNodeIdByOccurrenceId = new Map<string, GraphNodeId>();
 
-      Array.from(draft.individualPositions.entries())
-        .sort(([leftId], [rightId]) => (leftId < rightId ? -1 : leftId > rightId ? 1 : 0))
-        .forEach(([nodeId, position]) => {
-          const sourceNode = validated.nodeById.get(nodeId);
+      draft.individuals
+        .slice()
+        .sort((left, right) =>
+          left.occurrenceId < right.occurrenceId ? -1 : left.occurrenceId > right.occurrenceId ? 1 : 0,
+        )
+        .forEach((occurrence) => {
+          const sourceNode = validated.nodeById.get(occurrence.nodeId);
           if (!sourceNode || sourceNode.kind !== 'individual') {
             throw new KinshipGraphError('INVALID_GRAPH', 'An internal individual layout reference is invalid.', {
-              nodeId,
+              nodeId: occurrence.nodeId,
             });
           }
 
-          const occurrenceId = `occurrence:${JSON.stringify(['individual', nodeId])}`;
           const layoutNode: KinshipGraphLayoutIndividual = {
-            occurrenceId,
+            occurrenceId: occurrence.occurrenceId,
             node: sourceNode,
             sourceComponentId: draft.component.id,
-            relation: projection.relations.get(nodeId) ?? 'relative',
-            generationOffset: projection.generationOffsets.get(nodeId) ?? null,
-            focused: projection.focusNodeId === nodeId,
-            x: position.x + horizontalOffset,
-            y: position.y + verticalOffset,
+            relation: projection.relations.get(occurrence.nodeId) ?? 'relative',
+            generationOffset: projection.normalizeToFocusGeneration
+              ? occurrence.rank
+              : (projection.generationOffsets.get(occurrence.nodeId) ?? null),
+            focused: occurrence.canonical && projection.focusNodeId === occurrence.nodeId,
+            x: occurrence.x + horizontalOffset,
+            y: occurrence.y + verticalOffset,
             width: this.#settings.nodeWidth,
             height: this.#settings.nodeHeight,
           };
           individuals.push(layoutNode);
-          individualOccurrenceIds.push(occurrenceId);
-          finalIndividualById.set(nodeId, layoutNode);
+          individualOccurrenceIds.push(occurrence.occurrenceId);
+          individualNodeIdByOccurrenceId.set(occurrence.occurrenceId, occurrence.nodeId);
         });
 
-      Array.from(draft.familyPositions.entries())
-        .sort(([leftId], [rightId]) => (leftId < rightId ? -1 : leftId > rightId ? 1 : 0))
-        .forEach(([nodeId, position]) => {
-          const relations = validated.familyById.get(nodeId);
+      draft.families
+        .slice()
+        .sort((left, right) =>
+          left.occurrenceId < right.occurrenceId ? -1 : left.occurrenceId > right.occurrenceId ? 1 : 0,
+        )
+        .forEach((occurrence) => {
+          const relations = validated.familyById.get(occurrence.nodeId);
           if (!relations) {
             throw new KinshipGraphError('INVALID_GRAPH', 'An internal family layout reference is invalid.', {
-              nodeId,
+              nodeId: occurrence.nodeId,
             });
           }
 
-          const occurrenceId = `occurrence:${JSON.stringify(['family', nodeId])}`;
           const layoutFamily: KinshipGraphLayoutFamily = {
-            occurrenceId,
+            occurrenceId: occurrence.occurrenceId,
             node: relations.node,
             sourceComponentId: draft.component.id,
-            partnerNodeIds: relations.partners.filter((id) => finalIndividualById.has(id)),
-            childNodeIds: relations.children.filter((id) => finalIndividualById.has(id)),
-            x: position.x + horizontalOffset,
-            y: position.y + verticalOffset,
+            partnerNodeIds: occurrence.partnerOccurrenceIds.reduce<GraphNodeId[]>((result, occurrenceId) => {
+              const nodeId = individualNodeIdByOccurrenceId.get(occurrenceId);
+              if (nodeId !== undefined) result.push(nodeId);
+              return result;
+            }, []),
+            childNodeIds: occurrence.childOccurrenceIds.reduce<GraphNodeId[]>((result, occurrenceId) => {
+              const nodeId = individualNodeIdByOccurrenceId.get(occurrenceId);
+              if (nodeId !== undefined) result.push(nodeId);
+              return result;
+            }, []),
+            x: occurrence.x + horizontalOffset,
+            y: occurrence.y + verticalOffset,
           };
           families.push(layoutFamily);
-          familyOccurrenceIds.push(occurrenceId);
-          finalFamilyById.set(nodeId, layoutFamily);
+          familyOccurrenceIds.push(occurrence.occurrenceId);
         });
 
-      draft.edges.forEach((edge) => {
-        const sourceIndividual = finalIndividualById.get(edge.sourceNodeId);
-        const targetIndividual = finalIndividualById.get(edge.targetNodeId);
-        const sourceFamily = finalFamilyById.get(edge.sourceNodeId);
-        const targetFamily = finalFamilyById.get(edge.targetNodeId);
-        const occurrenceId = `occurrence:${JSON.stringify(['edge', edge.id])}`;
-        const localPoints = draft.edgePointsById.get(edge.id);
-        const points = localPoints?.map((point) => ({
+      const individualOccurrenceIdSet = new Set(individualOccurrenceIds);
+      const familyOccurrenceIdSet = new Set(familyOccurrenceIds);
+      draft.edges.forEach((occurrence) => {
+        const points = occurrence.points.map((point) => ({
           x: point.x + horizontalOffset,
           y: point.y + verticalOffset,
         }));
 
         if (
-          !points ||
-          (edge.kind === 'partner' && (!sourceIndividual || !targetFamily)) ||
-          (edge.kind === 'child' && (!sourceFamily || !targetIndividual))
+          (occurrence.edge.kind === 'partner' &&
+            (!individualOccurrenceIdSet.has(occurrence.sourceOccurrenceId) ||
+              !familyOccurrenceIdSet.has(occurrence.targetOccurrenceId))) ||
+          (occurrence.edge.kind === 'child' &&
+            (!familyOccurrenceIdSet.has(occurrence.sourceOccurrenceId) ||
+              !individualOccurrenceIdSet.has(occurrence.targetOccurrenceId)))
         ) {
           throw new KinshipGraphError('INVALID_EDGE', 'A projected edge has incompatible layout endpoints.', {
-            edgeId: edge.id,
+            edgeId: occurrence.edge.id,
           });
         }
 
@@ -345,17 +391,15 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
           '',
         );
         const layoutEdge: KinshipGraphLayoutEdge = {
-          occurrenceId,
-          edge,
-          sourceOccurrenceId:
-            edge.kind === 'partner' ? (sourceIndividual?.occurrenceId ?? '') : (sourceFamily?.occurrenceId ?? ''),
-          targetOccurrenceId:
-            edge.kind === 'partner' ? (targetFamily?.occurrenceId ?? '') : (targetIndividual?.occurrenceId ?? ''),
+          occurrenceId: occurrence.occurrenceId,
+          edge: occurrence.edge,
+          sourceOccurrenceId: occurrence.sourceOccurrenceId,
+          targetOccurrenceId: occurrence.targetOccurrenceId,
           points: normalizedPoints,
           path,
         };
         edges.push(layoutEdge);
-        edgeOccurrenceIds.push(occurrenceId);
+        edgeOccurrenceIds.push(occurrence.occurrenceId);
       });
 
       components.push({
@@ -373,7 +417,10 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
     });
 
     const lastComponent = components[components.length - 1];
-    const height = lastComponent === undefined ? this.#settings.padding * 2 : lastComponent.y + lastComponent.height;
+    const height =
+      lastComponent === undefined
+        ? Math.max(this.#settings.padding * 2, this.#settings.nodeWidth)
+        : lastComponent.y + lastComponent.height;
 
     if (![width, height, verticalOffset].every(Number.isFinite)) {
       throw new KinshipGraphError('INVALID_OPTIONS', 'The configured geometry produces non-finite layout bounds.');
@@ -1190,6 +1237,7 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
         ),
         generationOffsets: new Map(),
         focusNodeId: null,
+        normalizeToFocusGeneration: false,
       };
     }
 
@@ -1229,6 +1277,12 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
     const includeSiblings = includeSiblingsOption ?? true;
 
     const depth = input.depth;
+    if (depth === undefined && (includePartnersOption !== undefined || includeSiblingsOption !== undefined)) {
+      throw new KinshipGraphError(
+        'INVALID_OPTIONS',
+        'includePartners and includeSiblings can only be used with a depth-limited focus view.',
+      );
+    }
     if (depth === undefined) {
       return {
         selectedNodeIds: new Set(sourceComponent.nodeIds),
@@ -1243,6 +1297,7 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
         ),
         generationOffsets: new Map([[focusNode.id, 0]]),
         focusNodeId: focusNode.id,
+        normalizeToFocusGeneration: false,
       };
     }
 
@@ -1381,6 +1436,7 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
       relations,
       generationOffsets,
       focusNodeId: focusNode.id,
+      normalizeToFocusGeneration: true,
     };
   }
 
@@ -1390,10 +1446,29 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
     component: KinshipGraphComponent,
     selectedEdges: readonly KinshipGraphEdge[],
   ): KinshipGraphComponentDraft {
+    type Occurrence = {
+      readonly occurrenceId: string;
+      readonly nodeId: GraphNodeId;
+      readonly canonical: boolean;
+      readonly rank: number;
+    };
+    type PartnerNeighbor = {
+      readonly occurrenceId: string;
+      readonly familyId: GraphNodeId;
+    };
+    type Unit = {
+      readonly id: string;
+      readonly rank: number;
+      readonly occurrenceIds: readonly string[];
+      readonly familyIds: readonly GraphNodeId[];
+      readonly width: number;
+    };
+
     const selectedIndividualIds = component.nodeIds
       .filter((nodeId) => projection.selectedNodeIds.has(nodeId))
       .filter((nodeId) => validated.nodeById.get(nodeId)?.kind === 'individual')
       .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+    const selectedIndividualIdSet = new Set(selectedIndividualIds);
     const selectedFamilyRelations = component.nodeIds
       .filter((nodeId) => projection.selectedNodeIds.has(nodeId))
       .reduce<KinshipGraphFamilyRelations[]>((result, nodeId) => {
@@ -1402,1339 +1477,766 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
         return result;
       }, [])
       .sort((left, right) => (left.node.id < right.node.id ? -1 : left.node.id > right.node.id ? 1 : 0));
-    const indexById = new Map(selectedIndividualIds.map((nodeId, index) => [nodeId, index] as const));
-    const disjointSet = new KinshipGraphDisjointSet(selectedIndividualIds.length);
-
-    selectedFamilyRelations.forEach((family) => {
-      const partnerIds = family.partners.reduce<GraphNodeId[]>((result, partnerId) => {
-        const index = indexById.get(partnerId);
-        if (index !== undefined) result.push(partnerId);
-        return result;
-      }, []);
-      const firstId = partnerIds[0];
-      const first = firstId === undefined ? undefined : indexById.get(firstId);
-      const firstNode = firstId === undefined ? undefined : validated.nodeById.get(firstId);
-      if (firstId === undefined || first === undefined || firstNode?.kind !== 'individual') return;
-      const firstOffset = projection.generationOffsets.get(firstId);
-      partnerIds.slice(1).forEach((partnerId) => {
-        const index = indexById.get(partnerId);
-        const partnerNode = validated.nodeById.get(partnerId);
-        const partnerOffset = projection.generationOffsets.get(partnerId);
-        if (
-          index !== undefined &&
-          partnerNode?.kind === 'individual' &&
-          firstNode.lineageDepth === partnerNode.lineageDepth &&
-          (firstOffset === undefined || partnerOffset === undefined || firstOffset === partnerOffset)
-        ) {
-          disjointSet.union(first, index);
+    const componentEdges = selectedEdges
+      .slice()
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+    const partnerEdgeByRelationship = new Map(
+      componentEdges.reduce<Array<readonly [string, KinshipGraphEdge]>>((result, edge) => {
+        if (edge.kind === 'partner') {
+          result.push([JSON.stringify([edge.sourceNodeId, edge.targetNodeId]), edge]);
         }
-      });
-    });
+        return result;
+      }, []),
+    );
+    const visiblePartnersByFamilyId = new Map(
+      selectedFamilyRelations.map((family) => [
+        family.node.id,
+        family.partners
+          .filter((partnerId) => selectedIndividualIdSet.has(partnerId))
+          .sort((left, right) => {
+            const leftEdge = partnerEdgeByRelationship.get(JSON.stringify([left, family.node.id]));
+            const rightEdge = partnerEdgeByRelationship.get(JSON.stringify([right, family.node.id]));
+            const leftRole = leftEdge?.kind === 'partner' ? leftEdge.role : 'female';
+            const rightRole = rightEdge?.kind === 'partner' ? rightEdge.role : 'female';
+            return (
+              (leftRole === rightRole ? 0 : leftRole === 'male' ? -1 : 1) || (left < right ? -1 : left > right ? 1 : 0)
+            );
+          }),
+      ]),
+    );
+    const projectedRankByNodeId = new Map(
+      selectedIndividualIds.map((nodeId) => {
+        const node = validated.nodeById.get(nodeId);
+        return [
+          nodeId,
+          projection.normalizeToFocusGeneration
+            ? (projection.generationOffsets.get(nodeId) ?? 0)
+            : node?.kind === 'individual'
+              ? node.lineageDepth
+              : 0,
+        ] as const;
+      }),
+    );
+    const activeRankByFamilyId = new Map(
+      selectedFamilyRelations.map((family) => {
+        const visiblePartnerIds = visiblePartnersByFamilyId.get(family.node.id) ?? [];
+        if (projection.normalizeToFocusGeneration) {
+          const visibleChildId = family.children.find((childId) => selectedIndividualIdSet.has(childId));
+          return [
+            family.node.id,
+            visibleChildId === undefined
+              ? (projectedRankByNodeId.get(visiblePartnerIds[0] ?? '') ?? 0)
+              : (projectedRankByNodeId.get(visibleChildId) ?? 1) - 1,
+          ] as const;
+        }
+        return [
+          family.node.id,
+          family.children.length > 0
+            ? family.node.lineageDepth
+            : visiblePartnerIds.reduce(
+                (rank, partnerId, _index, partnerIds) => {
+                  const partner = validated.nodeById.get(partnerId);
+                  if (partner?.kind !== 'individual') return rank;
+                  const includesBiologicalRoot = partnerIds.some(
+                    (candidateId) => !validated.parentFamiliesByChildId.has(candidateId),
+                  );
+                  return includesBiologicalRoot
+                    ? Math.max(rank, partner.lineageDepth)
+                    : Math.min(rank, partner.lineageDepth);
+                },
+                visiblePartnerIds.some((partnerId) => !validated.parentFamiliesByChildId.has(partnerId))
+                  ? 0
+                  : family.node.lineageDepth,
+              ),
+        ] as const;
+      }),
+    );
+    const visiblePartnerFamiliesByNodeId = new Map(
+      selectedIndividualIds.map((nodeId) => [
+        nodeId,
+        selectedFamilyRelations
+          .filter((family) => visiblePartnersByFamilyId.get(family.node.id)?.includes(nodeId))
+          .sort(
+            (left, right) =>
+              Number(right.children.length > 0) - Number(left.children.length > 0) ||
+              (activeRankByFamilyId.get(right.node.id) ?? 0) - (activeRankByFamilyId.get(left.node.id) ?? 0) ||
+              (left.node.id < right.node.id ? -1 : left.node.id > right.node.id ? 1 : 0),
+          ),
+      ]),
+    );
+    const visibleChildNodeIds = new Set(
+      componentEdges.reduce<GraphNodeId[]>((result, edge) => {
+        if (edge.kind === 'child') result.push(edge.targetNodeId);
+        return result;
+      }, []),
+    );
+    const canonicalRankByNodeId = new Map<GraphNodeId, number>(
+      selectedIndividualIds.map((nodeId) => {
+        const node = validated.nodeById.get(nodeId);
+        const preferredFamily = visiblePartnerFamiliesByNodeId.get(nodeId)?.[0];
+        return [
+          nodeId,
+          node?.kind !== 'individual'
+            ? 0
+            : projection.normalizeToFocusGeneration
+              ? (projectedRankByNodeId.get(nodeId) ?? 0)
+              : visibleChildNodeIds.has(nodeId) || preferredFamily === undefined
+                ? node.lineageDepth
+                : (activeRankByFamilyId.get(preferredFamily.node.id) ?? node.lineageDepth),
+        ] as const;
+      }),
+    );
+    const primaryOccurrenceIdByNodeId = new Map(
+      selectedIndividualIds.map((nodeId) => [nodeId, `occurrence:${JSON.stringify(['individual', nodeId])}`] as const),
+    );
+    const occurrenceById = new Map<string, Occurrence>(
+      selectedIndividualIds.map((nodeId) => {
+        const occurrenceId = primaryOccurrenceIdByNodeId.get(nodeId) as string;
+        return [
+          occurrenceId,
+          {
+            occurrenceId,
+            nodeId,
+            canonical: true,
+            rank: canonicalRankByNodeId.get(nodeId) ?? 0,
+          },
+        ];
+      }),
+    );
+    const primaryDegreeByNodeId = new Map<GraphNodeId, number>(selectedIndividualIds.map((nodeId) => [nodeId, 0]));
+    const individualIndexByNodeId = new Map(selectedIndividualIds.map((nodeId, index) => [nodeId, index] as const));
+    const primaryPaths = new KinshipGraphDisjointSet(selectedIndividualIds.length);
+    const partnerNeighborsByOccurrenceId = new Map<string, PartnerNeighbor[]>(
+      Array.from(occurrenceById.keys()).map((occurrenceId) => [occurrenceId, []]),
+    );
+    const partnerOccurrenceIdsByFamilyId = new Map<GraphNodeId, readonly string[]>();
+    const singleFamilyIdByOccurrenceId = new Map<string, GraphNodeId>();
 
-    const groupMembers = new Map<number, GraphNodeId[]>();
-    selectedIndividualIds.forEach((nodeId, index) => {
-      const root = disjointSet.find(index);
-      const members = groupMembers.get(root) ?? [];
-      members.push(nodeId);
-      groupMembers.set(root, members);
-    });
-    groupMembers.forEach((members) => members.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)));
+    selectedFamilyRelations
+      .slice()
+      .sort((left, right) => {
+        const visiblePartnerDifference =
+          (visiblePartnersByFamilyId.get(right.node.id)?.length ?? 0) -
+          (visiblePartnersByFamilyId.get(left.node.id)?.length ?? 0);
+        const biologicalFamilyDifference = Number(right.children.length > 0) - Number(left.children.length > 0);
+        return (
+          visiblePartnerDifference ||
+          biologicalFamilyDifference ||
+          (left.node.id < right.node.id ? -1 : left.node.id > right.node.id ? 1 : 0)
+        );
+      })
+      .forEach((family) => {
+        const partnerIds = visiblePartnersByFamilyId.get(family.node.id) ?? [];
+        if (partnerIds.length === 0) {
+          partnerOccurrenceIdsByFamilyId.set(family.node.id, []);
+          return;
+        }
 
-    const groupRoots = Array.from(groupMembers.keys()).sort((left, right) => {
-      const leftId = groupMembers.get(left)?.[0] ?? '';
-      const rightId = groupMembers.get(right)?.[0] ?? '';
-      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
-    });
-    const groupIndexByRoot = new Map(groupRoots.map((root, index) => [root, index] as const));
-    const groupRootByNodeId = new Map<GraphNodeId, number>();
-    selectedIndividualIds.forEach((nodeId, index) => groupRootByNodeId.set(nodeId, disjointSet.find(index)));
-    const groupAdjacency = Array.from({ length: groupRoots.length }, () => new Set<number>());
-    const groupIndegree = Array.from({ length: groupRoots.length }, () => 0);
-    let partnerCompressionConflict = false;
+        if (partnerIds.length === 1) {
+          const nodeId = partnerIds[0] as GraphNodeId;
+          const activeRank = activeRankByFamilyId.get(family.node.id) ?? family.node.lineageDepth;
+          const canUsePrimary =
+            canonicalRankByNodeId.get(nodeId) === activeRank && (primaryDegreeByNodeId.get(nodeId) ?? 0) === 0;
+          const occurrenceId = canUsePrimary
+            ? (primaryOccurrenceIdByNodeId.get(nodeId) as string)
+            : `occurrence:${JSON.stringify(['individual', nodeId, 'partner', family.node.id])}`;
+          if (!canUsePrimary) {
+            occurrenceById.set(occurrenceId, {
+              occurrenceId,
+              nodeId,
+              canonical: false,
+              rank: activeRank,
+            });
+            partnerNeighborsByOccurrenceId.set(occurrenceId, []);
+          } else {
+            primaryDegreeByNodeId.set(nodeId, 1);
+          }
+          partnerOccurrenceIdsByFamilyId.set(family.node.id, [occurrenceId]);
+          singleFamilyIdByOccurrenceId.set(occurrenceId, family.node.id);
+          return;
+        }
 
-    selectedFamilyRelations.forEach((family) => {
-      family.partners.forEach((partnerId) => {
-        const parentRoot = groupRootByNodeId.get(partnerId);
-        const parentGroupIndex = parentRoot === undefined ? undefined : groupIndexByRoot.get(parentRoot);
-        if (parentGroupIndex === undefined) return;
-        family.children.forEach((childId) => {
-          const childRoot = groupRootByNodeId.get(childId);
-          const childGroupIndex = childRoot === undefined ? undefined : groupIndexByRoot.get(childRoot);
-          if (childGroupIndex === undefined) return;
-          if (parentGroupIndex === childGroupIndex) {
-            partnerCompressionConflict = true;
+        const leftNodeId = partnerIds[0] as GraphNodeId;
+        const rightNodeId = partnerIds[1] as GraphNodeId;
+        const activeRank = activeRankByFamilyId.get(family.node.id) ?? family.node.lineageDepth;
+        const leftIndex = individualIndexByNodeId.get(leftNodeId);
+        const rightIndex = individualIndexByNodeId.get(rightNodeId);
+        let useLeftPrimary =
+          canonicalRankByNodeId.get(leftNodeId) === activeRank && (primaryDegreeByNodeId.get(leftNodeId) ?? 0) < 2;
+        let useRightPrimary =
+          canonicalRankByNodeId.get(rightNodeId) === activeRank && (primaryDegreeByNodeId.get(rightNodeId) ?? 0) < 2;
+        if (
+          useLeftPrimary &&
+          useRightPrimary &&
+          leftIndex !== undefined &&
+          rightIndex !== undefined &&
+          primaryPaths.find(leftIndex) === primaryPaths.find(rightIndex)
+        ) {
+          useRightPrimary = false;
+        }
+        const leftOccurrenceId = useLeftPrimary
+          ? (primaryOccurrenceIdByNodeId.get(leftNodeId) as string)
+          : `occurrence:${JSON.stringify(['individual', leftNodeId, 'partner', family.node.id])}`;
+        const rightOccurrenceId = useRightPrimary
+          ? (primaryOccurrenceIdByNodeId.get(rightNodeId) as string)
+          : `occurrence:${JSON.stringify(['individual', rightNodeId, 'partner', family.node.id])}`;
+        [
+          { occurrenceId: leftOccurrenceId, nodeId: leftNodeId, canonical: useLeftPrimary },
+          { occurrenceId: rightOccurrenceId, nodeId: rightNodeId, canonical: useRightPrimary },
+        ].forEach((occurrence) => {
+          if (occurrence.canonical) {
+            primaryDegreeByNodeId.set(occurrence.nodeId, (primaryDegreeByNodeId.get(occurrence.nodeId) ?? 0) + 1);
             return;
           }
-          const targets = groupAdjacency[parentGroupIndex];
-          if (targets && !targets.has(childGroupIndex)) {
-            targets.add(childGroupIndex);
-            groupIndegree[childGroupIndex] = (groupIndegree[childGroupIndex] ?? 0) + 1;
-          }
-        });
-      });
-    });
-
-    const ranksByNodeId = new Map<GraphNodeId, number>();
-    if (!partnerCompressionConflict) {
-      const queue = groupIndegree.reduce<number[]>((result, degree, index) => {
-        if (degree === 0) result.push(index);
-        return result;
-      }, []);
-      const groupRanks = Array.from({ length: groupRoots.length }, () => 0);
-      let queueIndex = 0;
-      let processed = 0;
-      while (queueIndex < queue.length) {
-        const groupIndex = queue[queueIndex];
-        queueIndex += 1;
-        if (groupIndex === undefined) continue;
-        processed += 1;
-        groupAdjacency[groupIndex]?.forEach((target) => {
-          groupRanks[target] = Math.max(groupRanks[target] ?? 0, (groupRanks[groupIndex] ?? 0) + 1);
-          groupIndegree[target] = (groupIndegree[target] ?? 0) - 1;
-          if (groupIndegree[target] === 0) queue.push(target);
-        });
-      }
-      if (processed !== groupRoots.length) partnerCompressionConflict = true;
-      if (!partnerCompressionConflict) {
-        groupRoots.forEach((root, groupIndex) => {
-          groupMembers.get(root)?.forEach((nodeId) => ranksByNodeId.set(nodeId, groupRanks[groupIndex] ?? 0));
-        });
-      }
-    }
-
-    if (!partnerCompressionConflict) {
-      partnerCompressionConflict = selectedFamilyRelations.some((family) => {
-        const partnerRanks = family.partners.reduce<number[]>((result, partnerId) => {
-          const rank = ranksByNodeId.get(partnerId);
-          if (rank !== undefined) result.push(rank);
-          return result;
-        }, []);
-        if (partnerRanks.length === 0) return false;
-        const expectedChildRank = Math.max(...partnerRanks) + 1;
-        return family.children.some((childId) => {
-          const rank = ranksByNodeId.get(childId);
-          return rank !== undefined && rank !== expectedChildRank;
-        });
-      });
-    }
-
-    if (partnerCompressionConflict) {
-      ranksByNodeId.clear();
-      const adjacency = Array.from({ length: selectedIndividualIds.length }, () => new Set<number>());
-      const indegree = Array.from({ length: selectedIndividualIds.length }, () => 0);
-      selectedFamilyRelations.forEach((family) => {
-        family.partners.forEach((partnerId) => {
-          const parentIndex = indexById.get(partnerId);
-          if (parentIndex === undefined) return;
-          family.children.forEach((childId) => {
-            const childIndex = indexById.get(childId);
-            if (childIndex === undefined) return;
-            const targets = adjacency[parentIndex];
-            if (targets && !targets.has(childIndex)) {
-              targets.add(childIndex);
-              indegree[childIndex] = (indegree[childIndex] ?? 0) + 1;
-            }
+          occurrenceById.set(occurrence.occurrenceId, {
+            ...occurrence,
+            rank: activeRank,
           });
+          partnerNeighborsByOccurrenceId.set(occurrence.occurrenceId, []);
         });
+        if (useLeftPrimary && useRightPrimary && leftIndex !== undefined && rightIndex !== undefined) {
+          primaryPaths.union(leftIndex, rightIndex);
+        }
+        partnerNeighborsByOccurrenceId.get(leftOccurrenceId)?.push({
+          occurrenceId: rightOccurrenceId,
+          familyId: family.node.id,
+        });
+        partnerNeighborsByOccurrenceId.get(rightOccurrenceId)?.push({
+          occurrenceId: leftOccurrenceId,
+          familyId: family.node.id,
+        });
+        partnerOccurrenceIdsByFamilyId.set(family.node.id, [leftOccurrenceId, rightOccurrenceId]);
       });
-      const queue = indegree.reduce<number[]>((result, degree, index) => {
-        if (degree === 0) result.push(index);
-        return result;
-      }, []);
-      const ranks = Array.from({ length: selectedIndividualIds.length }, () => 0);
-      let queueIndex = 0;
-      while (queueIndex < queue.length) {
-        const current = queue[queueIndex];
-        queueIndex += 1;
-        if (current === undefined) continue;
-        adjacency[current]?.forEach((target) => {
-          ranks[target] = Math.max(ranks[target] ?? 0, (ranks[current] ?? 0) + 1);
-          indegree[target] = (indegree[target] ?? 0) - 1;
-          if (indegree[target] === 0) queue.push(target);
-        });
-      }
-      selectedIndividualIds.forEach((nodeId, index) => ranksByNodeId.set(nodeId, ranks[index] ?? 0));
-    }
 
-    const rows = new Map<number, GraphNodeId[]>();
-    selectedIndividualIds.forEach((nodeId) => {
-      const rank = ranksByNodeId.get(nodeId) ?? 0;
-      const row = rows.get(rank) ?? [];
-      row.push(nodeId);
-      rows.set(rank, row);
-    });
-    rows.forEach((row) => row.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)));
-    const ranks = Array.from(rows.keys()).sort((left, right) => left - right);
-    const neighborIdsByNodeId = new Map<GraphNodeId, Set<GraphNodeId>>(
-      selectedIndividualIds.map((nodeId) => [nodeId, new Set<GraphNodeId>()] as const),
-    );
-    const partnerDegreeByNodeId = new Map<GraphNodeId, number>(
-      selectedIndividualIds.map((nodeId) => [nodeId, 0] as const),
-    );
-    const partnerNeighborIdsByNodeId = new Map<GraphNodeId, Set<GraphNodeId>>(
-      selectedIndividualIds.map((nodeId) => [nodeId, new Set<GraphNodeId>()] as const),
-    );
+    const childOccurrenceIdByFamilyId = new Map<GraphNodeId, Map<GraphNodeId, string>>();
     selectedFamilyRelations.forEach((family) => {
-      const partners = family.partners.filter((nodeId) => ranksByNodeId.has(nodeId));
-      const children = family.children.filter((nodeId) => ranksByNodeId.has(nodeId));
-      partners.forEach((partnerId, index) => {
-        partners.slice(index + 1).forEach((otherPartnerId) => {
-          neighborIdsByNodeId.get(partnerId)?.add(otherPartnerId);
-          neighborIdsByNodeId.get(otherPartnerId)?.add(partnerId);
-          partnerNeighborIdsByNodeId.get(partnerId)?.add(otherPartnerId);
-          partnerNeighborIdsByNodeId.get(otherPartnerId)?.add(partnerId);
-          partnerDegreeByNodeId.set(partnerId, (partnerDegreeByNodeId.get(partnerId) ?? 0) + 1);
-          partnerDegreeByNodeId.set(otherPartnerId, (partnerDegreeByNodeId.get(otherPartnerId) ?? 0) + 1);
+      const childOccurrenceIdByNodeId = new Map<GraphNodeId, string>();
+      const childRank = (activeRankByFamilyId.get(family.node.id) ?? family.node.lineageDepth) + 1;
+      family.children
+        .filter((childId) => selectedIndividualIdSet.has(childId))
+        .forEach((childId) => {
+          const existingOccurrence = Array.from(occurrenceById.values())
+            .filter((occurrence) => occurrence.nodeId === childId && occurrence.rank === childRank)
+            .sort(
+              (left, right) =>
+                Number(right.canonical) - Number(left.canonical) ||
+                (left.occurrenceId < right.occurrenceId ? -1 : left.occurrenceId > right.occurrenceId ? 1 : 0),
+            )[0];
+          const occurrenceId =
+            existingOccurrence?.occurrenceId ??
+            `occurrence:${JSON.stringify(['individual', childId, 'child', family.node.id])}`;
+          if (!existingOccurrence) {
+            occurrenceById.set(occurrenceId, {
+              occurrenceId,
+              nodeId: childId,
+              canonical: false,
+              rank: childRank,
+            });
+            partnerNeighborsByOccurrenceId.set(occurrenceId, []);
+          }
+          childOccurrenceIdByNodeId.set(childId, occurrenceId);
         });
-        children.forEach((childId) => {
-          neighborIdsByNodeId.get(partnerId)?.add(childId);
-          neighborIdsByNodeId.get(childId)?.add(partnerId);
-        });
-      });
+      childOccurrenceIdByFamilyId.set(family.node.id, childOccurrenceIdByNodeId);
     });
 
-    let sweep = 0;
-    while (sweep < 4) {
-      const currentOrder = new Map<GraphNodeId, number>();
-      ranks.forEach((rank) => rows.get(rank)?.forEach((nodeId, index) => currentOrder.set(nodeId, index)));
-      ranks.forEach((rank) => {
-        const row = rows.get(rank);
-        const scoreByNodeId = new Map(
-          row?.map((nodeId) => {
-            const neighbors = Array.from(neighborIdsByNodeId.get(nodeId) ?? []).filter(
-              (neighborId) => (ranksByNodeId.get(neighborId) ?? rank) <= rank,
+    const units: Unit[] = [];
+    const unitIdByOccurrenceId = new Map<string, string>();
+    const unitIdByFamilyId = new Map<GraphNodeId, string>();
+    const localXByOccurrenceId = new Map<string, number>();
+    const localXByFamilyId = new Map<GraphNodeId, number>();
+    const visitedOccurrenceIds = new Set<string>();
+    Array.from(occurrenceById.keys())
+      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+      .forEach((candidateOccurrenceId) => {
+        if (visitedOccurrenceIds.has(candidateOccurrenceId)) return;
+        const neighbors = partnerNeighborsByOccurrenceId.get(candidateOccurrenceId) ?? [];
+        let occurrenceIds: string[];
+        let familyIds: GraphNodeId[];
+        if (neighbors.length === 0) {
+          occurrenceIds = [candidateOccurrenceId];
+          const singleFamilyId = singleFamilyIdByOccurrenceId.get(candidateOccurrenceId);
+          familyIds = singleFamilyId === undefined ? [] : [singleFamilyId];
+        } else {
+          const componentOccurrenceIds: string[] = [];
+          const queue = [candidateOccurrenceId];
+          let queueIndex = 0;
+          while (queueIndex < queue.length) {
+            const occurrenceId = queue[queueIndex];
+            queueIndex += 1;
+            if (occurrenceId === undefined || componentOccurrenceIds.includes(occurrenceId)) continue;
+            componentOccurrenceIds.push(occurrenceId);
+            (partnerNeighborsByOccurrenceId.get(occurrenceId) ?? []).forEach((neighbor) => {
+              if (!componentOccurrenceIds.includes(neighbor.occurrenceId)) queue.push(neighbor.occurrenceId);
+            });
+          }
+          const endpoint = componentOccurrenceIds
+            .filter((occurrenceId) => (partnerNeighborsByOccurrenceId.get(occurrenceId)?.length ?? 0) === 1)
+            .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))[0];
+          if (endpoint === undefined) {
+            throw new KinshipGraphError('INVALID_GRAPH', 'Partner occurrences must form an acyclic path.', {
+              componentId: component.id,
+              reason: 'PARTNER_OCCURRENCE_CYCLE',
+            });
+          }
+          occurrenceIds = [endpoint];
+          familyIds = [];
+          while (occurrenceIds.length < componentOccurrenceIds.length) {
+            const current = occurrenceIds[occurrenceIds.length - 1] as string;
+            const previous = occurrenceIds[occurrenceIds.length - 2];
+            const next = (partnerNeighborsByOccurrenceId.get(current) ?? []).find(
+              (neighbor) => neighbor.occurrenceId !== previous,
             );
-            return [
-              nodeId,
-              neighbors.length === 0
-                ? (currentOrder.get(nodeId) ?? 0)
-                : neighbors.reduce((sum, neighborId) => sum + (currentOrder.get(neighborId) ?? 0), 0) /
-                  neighbors.length,
-            ] as const;
-          }) ?? [],
-        );
-        row?.sort((left, right) => {
-          return (
-            (scoreByNodeId.get(left) ?? 0) - (scoreByNodeId.get(right) ?? 0) ||
-            (currentOrder.get(left) ?? 0) - (currentOrder.get(right) ?? 0) ||
-            (left < right ? -1 : left > right ? 1 : 0)
+            if (!next) break;
+            familyIds.push(next.familyId);
+            occurrenceIds.push(next.occurrenceId);
+          }
+        }
+        occurrenceIds.forEach((occurrenceId) => visitedOccurrenceIds.add(occurrenceId));
+        const firstOccurrence = occurrenceById.get(occurrenceIds[0] as string);
+        const rank = firstOccurrence?.rank ?? 0;
+        if (occurrenceIds.some((occurrenceId) => occurrenceById.get(occurrenceId)?.rank !== rank)) {
+          throw new KinshipGraphError('INVALID_GRAPH', 'Partner occurrences span incompatible visual generations.', {
+            componentId: component.id,
+            reason: 'PARTNER_RANK_CONFLICT',
+          });
+        }
+        const hasSingleFamily = familyIds.length === 1 && occurrenceIds.length === 1;
+        const width =
+          occurrenceIds.length * this.#settings.nodeWidth +
+          Math.max(0, occurrenceIds.length - 1) * this.#settings.horizontalGap;
+        const unitId = `unit:${JSON.stringify(occurrenceIds.slice().sort())}`;
+        units.push({ id: unitId, rank, occurrenceIds, familyIds, width });
+        const firstCenterX = -width / 2 + this.#settings.nodeWidth / 2;
+        occurrenceIds.forEach((occurrenceId, index) => {
+          unitIdByOccurrenceId.set(occurrenceId, unitId);
+          localXByOccurrenceId.set(
+            occurrenceId,
+            firstCenterX + index * (this.#settings.nodeWidth + this.#settings.horizontalGap),
           );
         });
+        if (hasSingleFamily) {
+          const familyId = familyIds[0] as GraphNodeId;
+          unitIdByFamilyId.set(familyId, unitId);
+          localXByFamilyId.set(familyId, localXByOccurrenceId.get(occurrenceIds[0] as string) ?? 0);
+        } else {
+          familyIds.forEach((familyId, index) => {
+            const leftX = localXByOccurrenceId.get(occurrenceIds[index] as string) ?? 0;
+            const rightX = localXByOccurrenceId.get(occurrenceIds[index + 1] as string) ?? leftX;
+            unitIdByFamilyId.set(familyId, unitId);
+            localXByFamilyId.set(familyId, (leftX + rightX) / 2);
+          });
+        }
+      });
+    selectedFamilyRelations
+      .filter((family) => (partnerOccurrenceIdsByFamilyId.get(family.node.id)?.length ?? 0) === 0)
+      .forEach((family) => {
+        const unitId = `unit:${JSON.stringify(['family', family.node.id])}`;
+        units.push({
+          id: unitId,
+          rank: activeRankByFamilyId.get(family.node.id) ?? family.node.lineageDepth,
+          occurrenceIds: [],
+          familyIds: [family.node.id],
+          width: 8,
+        });
+        unitIdByFamilyId.set(family.node.id, unitId);
+        localXByFamilyId.set(family.node.id, 0);
       });
 
-      currentOrder.clear();
-      ranks.forEach((rank) => rows.get(rank)?.forEach((nodeId, index) => currentOrder.set(nodeId, index)));
+    const unitById = new Map(units.map((unit) => [unit.id, unit] as const));
+    const neighborUnitIds = new Map(units.map((unit) => [unit.id, new Set<string>()] as const));
+    selectedFamilyRelations.forEach((family) => {
+      const parentUnitId = unitIdByFamilyId.get(family.node.id);
+      if (parentUnitId === undefined) return;
+      family.children.forEach((childId) => {
+        const childOccurrenceId = childOccurrenceIdByFamilyId.get(family.node.id)?.get(childId);
+        const childUnitId = childOccurrenceId === undefined ? undefined : unitIdByOccurrenceId.get(childOccurrenceId);
+        if (childUnitId === undefined || childUnitId === parentUnitId) return;
+        neighborUnitIds.get(parentUnitId)?.add(childUnitId);
+        neighborUnitIds.get(childUnitId)?.add(parentUnitId);
+      });
+    });
+    const rows = units.reduce<Map<number, string[]>>((result, unit) => {
+      const row = result.get(unit.rank) ?? [];
+      row.push(unit.id);
+      result.set(unit.rank, row);
+      return result;
+    }, new Map());
+    rows.forEach((row) => row.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)));
+    const ranks = Array.from(rows.keys()).sort((left, right) => left - right);
+    let orderingSweep = 0;
+    while (orderingSweep < 4) {
+      let orderByUnitId = new Map<string, number>();
+      ranks.forEach((rank) => rows.get(rank)?.forEach((unitId, index) => orderByUnitId.set(unitId, index)));
+      ranks.forEach((rank) => {
+        const row = rows.get(rank);
+        if (!row) return;
+        const scoreByUnitId = new Map(
+          row.map((unitId) => {
+            const neighbors = Array.from(neighborUnitIds.get(unitId) ?? []).filter(
+              (neighborId) => (unitById.get(neighborId)?.rank ?? rank) < rank,
+            );
+            return [
+              unitId,
+              neighbors.length === 0
+                ? (orderByUnitId.get(unitId) ?? 0)
+                : neighbors.reduce((sum, neighborId) => sum + (orderByUnitId.get(neighborId) ?? 0), 0) /
+                  neighbors.length,
+            ] as const;
+          }),
+        );
+        row.sort(
+          (left, right) =>
+            (scoreByUnitId.get(left) ?? 0) - (scoreByUnitId.get(right) ?? 0) ||
+            (orderByUnitId.get(left) ?? 0) - (orderByUnitId.get(right) ?? 0) ||
+            (left < right ? -1 : left > right ? 1 : 0),
+        );
+      });
+      orderByUnitId = new Map<string, number>();
+      ranks.forEach((rank) => rows.get(rank)?.forEach((unitId, index) => orderByUnitId.set(unitId, index)));
       ranks
         .slice()
         .reverse()
         .forEach((rank) => {
           const row = rows.get(rank);
-          const scoreByNodeId = new Map(
-            row?.map((nodeId) => {
-              const neighbors = Array.from(neighborIdsByNodeId.get(nodeId) ?? []).filter(
-                (neighborId) => (ranksByNodeId.get(neighborId) ?? rank) >= rank,
+          if (!row) return;
+          const scoreByUnitId = new Map(
+            row.map((unitId) => {
+              const neighbors = Array.from(neighborUnitIds.get(unitId) ?? []).filter(
+                (neighborId) => (unitById.get(neighborId)?.rank ?? rank) > rank,
               );
               return [
-                nodeId,
+                unitId,
                 neighbors.length === 0
-                  ? (currentOrder.get(nodeId) ?? 0)
-                  : neighbors.reduce((sum, neighborId) => sum + (currentOrder.get(neighborId) ?? 0), 0) /
+                  ? (orderByUnitId.get(unitId) ?? 0)
+                  : neighbors.reduce((sum, neighborId) => sum + (orderByUnitId.get(neighborId) ?? 0), 0) /
                     neighbors.length,
               ] as const;
-            }) ?? [],
+            }),
           );
-          row?.sort((left, right) => {
-            return (
-              (scoreByNodeId.get(left) ?? 0) - (scoreByNodeId.get(right) ?? 0) ||
-              (currentOrder.get(left) ?? 0) - (currentOrder.get(right) ?? 0) ||
-              (left < right ? -1 : left > right ? 1 : 0)
-            );
-          });
-        });
-
-      sweep += 1;
-    }
-
-    const orderingGroupsByRank = new Map<number, GraphNodeId[][]>();
-    selectedFamilyRelations.forEach((family) => {
-      const selectedPartners = family.partners.filter((nodeId) => ranksByNodeId.has(nodeId));
-      const orderedMembers = selectedPartners.length === 0 ? family.children : selectedPartners;
-      const membersByRank = orderedMembers.reduce<Map<number, GraphNodeId[]>>((result, nodeId) => {
-        const rank = ranksByNodeId.get(nodeId);
-        if (rank === undefined) return result;
-        const members = result.get(rank) ?? [];
-        members.push(nodeId);
-        result.set(rank, members);
-        return result;
-      }, new Map());
-      membersByRank.forEach((members, rank) => {
-        if (members.length < 2) return;
-        const groups = orderingGroupsByRank.get(rank) ?? [];
-        groups.push(members);
-        orderingGroupsByRank.set(rank, groups);
-      });
-    });
-    ranks.forEach((rank) => {
-      const row = rows.get(rank);
-      if (!row) return;
-      const indexByNodeId = new Map(row.map((nodeId, index) => [nodeId, index] as const));
-      const rowGroups = new KinshipGraphDisjointSet(row.length);
-      (orderingGroupsByRank.get(rank) ?? []).forEach((members) => {
-        const firstIndex = indexByNodeId.get(members[0] ?? '');
-        if (firstIndex === undefined) return;
-        members.slice(1).forEach((nodeId) => {
-          const memberIndex = indexByNodeId.get(nodeId);
-          if (memberIndex !== undefined) rowGroups.union(firstIndex, memberIndex);
-        });
-      });
-      const membersByRoot = row.reduce<Map<number, GraphNodeId[]>>((result, nodeId, index) => {
-        const root = rowGroups.find(index);
-        const members = result.get(root) ?? [];
-        members.push(nodeId);
-        result.set(root, members);
-        return result;
-      }, new Map());
-      rows.set(
-        rank,
-        Array.from(membersByRoot.values())
-          .map((members) => ({
-            members,
-            minimumIndex: members.reduce(
-              (minimum, nodeId) => Math.min(minimum, indexByNodeId.get(nodeId) ?? Number.POSITIVE_INFINITY),
-              Number.POSITIVE_INFINITY,
-            ),
-          }))
-          .sort(
+          row.sort(
             (left, right) =>
-              left.minimumIndex - right.minimumIndex ||
-              ((left.members[0] ?? '') < (right.members[0] ?? '')
-                ? -1
-                : (left.members[0] ?? '') > (right.members[0] ?? '')
-                  ? 1
-                  : 0),
-          )
-          .flatMap(({ members }) => {
-            const memberIds = new Set(members);
-            const partnerNeighborIdsByMemberId = new Map(
-              members.map((nodeId) => [
-                nodeId,
-                new Set(
-                  Array.from(partnerNeighborIdsByNodeId.get(nodeId) ?? []).filter((neighborId) =>
-                    memberIds.has(neighborId),
-                  ),
-                ),
-              ]),
-            );
-            const pathEndpoints = members
-              .filter((nodeId) => partnerNeighborIdsByMemberId.get(nodeId)?.size === 1)
-              .sort(
-                (left, right) =>
-                  (indexByNodeId.get(left) ?? 0) - (indexByNodeId.get(right) ?? 0) ||
-                  (left < right ? -1 : left > right ? 1 : 0),
-              );
-            const partnerEdgeCount =
-              Array.from(partnerNeighborIdsByMemberId.values()).reduce(
-                (count, neighborIds) => count + neighborIds.size,
-                0,
-              ) / 2;
-            if (
-              members.length > 1 &&
-              pathEndpoints.length === 2 &&
-              partnerEdgeCount === members.length - 1 &&
-              members.every((nodeId) => {
-                const degree = partnerNeighborIdsByMemberId.get(nodeId)?.size ?? 0;
-                return degree === 1 || degree === 2;
-              })
-            ) {
-              const pathMembers = [pathEndpoints[0] as GraphNodeId];
-              const visitedPathMemberIds = new Set(pathMembers);
-              members.slice(1).forEach(() => {
-                const current = pathMembers[pathMembers.length - 1];
-                if (current === undefined) return;
-                const next = Array.from(partnerNeighborIdsByMemberId.get(current) ?? [])
-                  .filter((nodeId) => !visitedPathMemberIds.has(nodeId))
-                  .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))[0];
-                if (next === undefined) return;
-                pathMembers.push(next);
-                visitedPathMemberIds.add(next);
-              });
-              if (pathMembers.length === members.length) return pathMembers;
-            }
-
-            const orderedMembers = members.sort(
-              (left, right) =>
-                (indexByNodeId.get(left) ?? 0) - (indexByNodeId.get(right) ?? 0) ||
-                (left < right ? -1 : left > right ? 1 : 0),
-            );
-            const seed = orderedMembers.reduce<GraphNodeId | undefined>((current, nodeId) => {
-              if (current === undefined) return nodeId;
-              const degreeDifference =
-                (partnerDegreeByNodeId.get(nodeId) ?? 0) - (partnerDegreeByNodeId.get(current) ?? 0);
-              return degreeDifference > 0 ||
-                (degreeDifference === 0 && (indexByNodeId.get(nodeId) ?? 0) < (indexByNodeId.get(current) ?? 0))
-                ? nodeId
-                : current;
-            }, undefined);
-            if (seed === undefined || (partnerDegreeByNodeId.get(seed) ?? 0) < 2) return orderedMembers;
-            const otherMembers = orderedMembers.filter((nodeId) => nodeId !== seed);
-            const middle = Math.floor(otherMembers.length / 2);
-            return [...otherMembers.slice(0, middle), seed, ...otherMembers.slice(middle)];
-          }),
-      );
-    });
-
-    const minRank = ranks[0] ?? 0;
-    const maxRank = ranks[ranks.length - 1] ?? minRank;
-    const maximumRowLength = ranks.reduce((maximum, rank) => Math.max(maximum, rows.get(rank)?.length ?? 0), 0);
-    const contentWidth =
-      maximumRowLength === 0
-        ? 0
-        : maximumRowLength * this.#settings.nodeWidth + (maximumRowLength - 1) * this.#settings.horizontalGap;
-    const width = contentWidth + this.#settings.padding * 2;
-    const rankSpan = maxRank - minRank;
-    const height =
-      (rankSpan + 1) * this.#settings.nodeHeight + rankSpan * this.#settings.generationGap + this.#settings.padding * 2;
-    if (![contentWidth, width, height].every(Number.isFinite)) {
-      throw new KinshipGraphError('INVALID_OPTIONS', 'The configured geometry produces non-finite layout bounds.');
-    }
-    const individualPositions = new Map<GraphNodeId, { readonly x: number; readonly y: number }>();
-
-    ranks.forEach((rank) => {
-      const row = rows.get(rank) ?? [];
-      const rowWidth =
-        row.length * this.#settings.nodeWidth + Math.max(0, row.length - 1) * this.#settings.horizontalGap;
-      const startX = this.#settings.padding + (contentWidth - rowWidth) / 2 + this.#settings.nodeWidth / 2;
-      const y =
-        this.#settings.padding +
-        (rank - minRank) * (this.#settings.nodeHeight + this.#settings.generationGap) +
-        this.#settings.nodeHeight / 2;
-      row.forEach((nodeId, index) => {
-        individualPositions.set(nodeId, {
-          x: startX + index * (this.#settings.nodeWidth + this.#settings.horizontalGap),
-          y,
+              (scoreByUnitId.get(left) ?? 0) - (scoreByUnitId.get(right) ?? 0) ||
+              (orderByUnitId.get(left) ?? 0) - (orderByUnitId.get(right) ?? 0) ||
+              (left < right ? -1 : left > right ? 1 : 0),
+          );
         });
+      orderingSweep += 1;
+    }
+
+    const unitCenterXById = new Map<string, number>();
+    const interUnitGap = this.#settings.horizontalGap * 2;
+    rows.forEach((row) => {
+      const rowWidth =
+        row.reduce((sum, unitId) => sum + (unitById.get(unitId)?.width ?? 0), 0) +
+        Math.max(0, row.length - 1) * interUnitGap;
+      let cursor = -rowWidth / 2;
+      row.forEach((unitId) => {
+        const width = unitById.get(unitId)?.width ?? 0;
+        unitCenterXById.set(unitId, cursor + width / 2);
+        cursor += width + interUnitGap;
       });
     });
-    const rowIndexByNodeId = new Map<GraphNodeId, number>();
-    rows.forEach((row) => row.forEach((nodeId, index) => rowIndexByNodeId.set(nodeId, index)));
-
-    const componentEdges = selectedEdges
-      .slice()
-      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
-    const partnerEdgeByFamilyAndIndividualId = componentEdges.reduce<Map<string, KinshipGraphEdge>>((result, edge) => {
-      if (edge.kind === 'partner') {
-        result.set(JSON.stringify([edge.targetNodeId, edge.sourceNodeId]), edge);
-      }
-      return result;
-    }, new Map());
-    const familyKindById = new Map<GraphNodeId, 'hidden' | 'single' | 'simple' | 'external'>();
-    const externalSideByFamilyId = new Map<GraphNodeId, 'left' | 'right'>();
-    const individualLeft = Array.from(individualPositions.values()).reduce(
-      (minimum, position) => Math.min(minimum, position.x - this.#settings.nodeWidth / 2),
-      Number.POSITIVE_INFINITY,
-    );
-    const individualRight = Array.from(individualPositions.values()).reduce(
-      (maximum, position) => Math.max(maximum, position.x + this.#settings.nodeWidth / 2),
-      Number.NEGATIVE_INFINITY,
-    );
-
-    selectedFamilyRelations.forEach((family) => {
-      const selectedPartnerIds = family.partners.filter((nodeId) => individualPositions.has(nodeId));
-      if (selectedPartnerIds.length === 0) {
-        familyKindById.set(family.node.id, 'hidden');
-        return;
-      }
-      if (selectedPartnerIds.length === 1) {
-        const partnerId = selectedPartnerIds[0] as GraphNodeId;
-        const edge = partnerEdgeByFamilyAndIndividualId.get(JSON.stringify([family.node.id, partnerId]));
-        familyKindById.set(family.node.id, 'single');
-        externalSideByFamilyId.set(
-          family.node.id,
-          edge?.kind === 'partner' && edge.role === 'female' ? 'left' : 'right',
-        );
-        return;
-      }
-      const positions = selectedPartnerIds
-        .map((nodeId) => individualPositions.get(nodeId))
-        .filter((position): position is { readonly x: number; readonly y: number } => position !== undefined);
-      const sameRow = positions.every((position) => position.y === positions[0]?.y);
-      const partnerIndices = selectedPartnerIds
-        .map((nodeId) => rowIndexByNodeId.get(nodeId))
-        .filter((index): index is number => index !== undefined);
-      const hasInterveningCard =
-        partnerIndices.length !== selectedPartnerIds.length ||
-        Math.max(...partnerIndices) - Math.min(...partnerIndices) + 1 !== partnerIndices.length;
-      if (sameRow && !hasInterveningCard) {
-        familyKindById.set(family.node.id, 'simple');
-        return;
-      }
-      familyKindById.set(family.node.id, 'external');
-      const leftDistance = positions.reduce(
-        (average, position, index) => average + (position.x - individualLeft - average) / (index + 1),
-        0,
-      );
-      const rightDistance = positions.reduce(
-        (average, position, index) => average + (individualRight - position.x - average) / (index + 1),
-        0,
-      );
-      externalSideByFamilyId.set(family.node.id, leftDistance <= rightDistance ? 'left' : 'right');
-    });
-
-    const externalRouteCountBySourceAndSide = new Map<string, number>();
-    selectedFamilyRelations
-      .filter((family) => externalSideByFamilyId.has(family.node.id))
-      .forEach((family) => {
-        const side = externalSideByFamilyId.get(family.node.id);
-        if (side === undefined) return;
-        family.partners
-          .filter((partnerId) => individualPositions.has(partnerId))
-          .forEach((partnerId) => {
-            const key = JSON.stringify([partnerId, side]);
-            externalRouteCountBySourceAndSide.set(key, (externalRouteCountBySourceAndSide.get(key) ?? 0) + 1);
-          });
-      });
-
-    const externalXByFamilyId = new Map<GraphNodeId, number>();
-    const externalRankSpanByFamilyId = new Map<GraphNodeId, number>();
-    selectedFamilyRelations
-      .filter((family) => externalSideByFamilyId.has(family.node.id))
-      .forEach((family) => {
-        const partnerRanks = family.partners.reduce<number[]>((result, partnerId) => {
-          const rank = ranksByNodeId.get(partnerId);
-          if (rank !== undefined && individualPositions.has(partnerId)) result.push(rank);
+    let alignmentSweep = 0;
+    while (alignmentSweep < 4) {
+      selectedFamilyRelations.forEach((family) => {
+        const parentUnitId = unitIdByFamilyId.get(family.node.id);
+        if (parentUnitId === undefined) return;
+        const childCenters = family.children.reduce<number[]>((result, childId) => {
+          const occurrenceId = childOccurrenceIdByFamilyId.get(family.node.id)?.get(childId);
+          const unitId = occurrenceId === undefined ? undefined : unitIdByOccurrenceId.get(occurrenceId);
+          if (occurrenceId !== undefined && unitId !== undefined) {
+            result.push((unitCenterXById.get(unitId) ?? 0) + (localXByOccurrenceId.get(occurrenceId) ?? 0));
+          }
           return result;
         }, []);
-        externalRankSpanByFamilyId.set(
-          family.node.id,
-          partnerRanks.length === 0 ? 0 : Math.max(...partnerRanks) - Math.min(...partnerRanks),
-        );
+        if (childCenters.length === 0) return;
+        const childCenter = childCenters.reduce((sum, x) => sum + x, 0) / childCenters.length;
+        unitCenterXById.set(parentUnitId, childCenter - (localXByFamilyId.get(family.node.id) ?? 0));
       });
-    (['left', 'right'] as const).forEach((side) => {
-      selectedFamilyRelations
-        .filter((family) => externalSideByFamilyId.get(family.node.id) === side)
-        .sort(
-          (left, right) =>
-            (externalRankSpanByFamilyId.get(left.node.id) ?? 0) -
-              (externalRankSpanByFamilyId.get(right.node.id) ?? 0) ||
-            (left.node.id < right.node.id ? -1 : left.node.id > right.node.id ? 1 : 0),
-        )
-        .forEach((family, index) => {
-          const distance = Math.max(4, this.#settings.horizontalGap) + index * 48;
-          externalXByFamilyId.set(
-            family.node.id,
-            side === 'left' ? individualLeft - distance : individualRight + distance,
-          );
+      rows.forEach((row) => {
+        row.forEach((unitId, index) => {
+          const previousId = row[index - 1];
+          if (previousId === undefined) return;
+          const minimumCenter =
+            (unitCenterXById.get(previousId) ?? 0) +
+            (unitById.get(previousId)?.width ?? 0) / 2 +
+            interUnitGap +
+            (unitById.get(unitId)?.width ?? 0) / 2;
+          if ((unitCenterXById.get(unitId) ?? 0) < minimumCenter) {
+            unitCenterXById.set(unitId, minimumCenter);
+          }
         });
-    });
-    const baselineChildRouteIntervalsByRank = new Map<
-      number,
-      Array<{
-        readonly familyId: GraphNodeId;
-        readonly sourceX: number;
-        readonly minimumX: number;
-        readonly maximumX: number;
-      }>
-    >();
-    selectedFamilyRelations.forEach((family) => {
-      const childPositions = family.children.reduce<Array<{ readonly x: number; readonly rank: number }>>(
-        (result, childId) => {
-          const position = individualPositions.get(childId);
-          const rank = ranksByNodeId.get(childId);
-          if (position !== undefined && rank !== undefined) result.push({ x: position.x, rank });
-          return result;
-        },
-        [],
-      );
-      const childRank = childPositions[0]?.rank;
-      if (childRank === undefined) return;
-      const partnerXs = family.partners.reduce<number[]>((result, partnerId) => {
-        const position = individualPositions.get(partnerId);
-        if (position !== undefined) result.push(position.x);
-        return result;
-      }, []);
-      const childXs = childPositions.map(({ x }) => x);
-      const kind = familyKindById.get(family.node.id) ?? 'hidden';
-      const sourceX =
-        kind === 'hidden'
-          ? childXs.reduce((average, x, index) => average + (x - average) / (index + 1), 0)
-          : kind === 'simple'
-            ? partnerXs.reduce((average, x, index) => average + (x - average) / (index + 1), 0)
-            : (externalXByFamilyId.get(family.node.id) ?? width / 2);
-      const routeXs = [sourceX, ...childXs];
-      const intervals = baselineChildRouteIntervalsByRank.get(childRank) ?? [];
-      intervals.push({
-        familyId: family.node.id,
-        sourceX,
-        minimumX: routeXs.reduce((minimum, x) => Math.min(minimum, x), Number.POSITIVE_INFINITY),
-        maximumX: routeXs.reduce((maximum, x) => Math.max(maximum, x), Number.NEGATIVE_INFINITY),
+        row
+          .slice(0, -1)
+          .reverse()
+          .forEach((unitId, reverseIndex) => {
+            const index = row.length - reverseIndex - 2;
+            const nextId = row[index + 1];
+            if (nextId === undefined) return;
+            const maximumCenter =
+              (unitCenterXById.get(nextId) ?? 0) -
+              (unitById.get(nextId)?.width ?? 0) / 2 -
+              interUnitGap -
+              (unitById.get(unitId)?.width ?? 0) / 2;
+            if ((unitCenterXById.get(unitId) ?? 0) > maximumCenter) {
+              unitCenterXById.set(unitId, maximumCenter);
+            }
+          });
       });
-      baselineChildRouteIntervalsByRank.set(childRank, intervals);
-    });
-    const localSingleFamilyIds = new Set<GraphNodeId>();
-    const occupiedLocalSingleSlotKeys = new Set<string>();
-    selectedFamilyRelations
-      .filter((family) => familyKindById.get(family.node.id) === 'single')
-      .slice()
-      .sort((left, right) => (left.node.id < right.node.id ? -1 : left.node.id > right.node.id ? 1 : 0))
-      .forEach((family) => {
-        const selectedPartnerIds = family.partners.filter((partnerId) => individualPositions.has(partnerId));
-        const partnerId = selectedPartnerIds.length === 1 ? selectedPartnerIds[0] : undefined;
-        const side = externalSideByFamilyId.get(family.node.id);
-        if (
-          partnerId === undefined ||
-          side === undefined ||
-          (externalRouteCountBySourceAndSide.get(JSON.stringify([partnerId, side])) ?? 0) !== 1
-        ) {
-          return;
-        }
-        const source = individualPositions.get(partnerId);
-        const rank = ranksByNodeId.get(partnerId);
-        const sourceIndex = rowIndexByNodeId.get(partnerId);
-        const sourceRow = rank === undefined ? undefined : rows.get(rank);
-        if (source === undefined || rank === undefined || sourceIndex === undefined || sourceRow === undefined) return;
-        const direction = side === 'left' ? -1 : 1;
-        const hasPartnerInDirection = Array.from(partnerNeighborIdsByNodeId.get(partnerId) ?? []).some((nodeId) => {
-          const position = individualPositions.get(nodeId);
-          return position !== undefined && (direction < 0 ? position.x < source.x : position.x > source.x);
-        });
-        if (hasPartnerInDirection) return;
-        const candidateX = source.x + direction * (this.#settings.nodeWidth / 2 + 6);
-        const minimumX = candidateX - (family.node.missingParentRoles.includes('father') ? 40 : 4);
-        const maximumX = candidateX + (family.node.missingParentRoles.includes('mother') ? 40 : 4);
-        const sourceMinimumX = source.x - this.#settings.nodeWidth / 2;
-        const sourceMaximumX = source.x + this.#settings.nodeWidth / 2;
-        const clearsSource = side === 'left' ? maximumX + 2 <= sourceMinimumX : minimumX >= sourceMaximumX + 2;
-        const neighborId = sourceRow[sourceIndex + direction];
-        const neighbor = neighborId === undefined ? undefined : individualPositions.get(neighborId);
-        const collidesWithCard =
-          neighbor !== undefined &&
-          !(
-            maximumX + 2 <= neighbor.x - this.#settings.nodeWidth / 2 ||
-            neighbor.x + this.#settings.nodeWidth / 2 + 2 <= minimumX
-          );
-        const childPositions = family.children.reduce<Array<{ readonly x: number; readonly rank: number }>>(
-          (result, childId) => {
-            const position = individualPositions.get(childId);
-            const childRank = ranksByNodeId.get(childId);
-            if (position !== undefined && childRank !== undefined) result.push({ x: position.x, rank: childRank });
-            return result;
-          },
-          [],
-        );
-        const childRank = childPositions[0]?.rank;
-        const candidateRouteXs = [candidateX, ...childPositions.map(({ x }) => x)];
-        const candidateMinimumX = candidateRouteXs.reduce(
-          (minimum, x) => Math.min(minimum, x),
-          Number.POSITIVE_INFINITY,
-        );
-        const candidateMaximumX = candidateRouteXs.reduce(
-          (maximum, x) => Math.max(maximum, x),
-          Number.NEGATIVE_INFINITY,
-        );
-        const overlapsAnotherChildRoute =
-          childRank !== undefined &&
-          (baselineChildRouteIntervalsByRank.get(childRank) ?? []).some(
-            (interval) =>
-              interval.familyId !== family.node.id &&
-              (Math.max(candidateMinimumX, interval.minimumX) < Math.min(candidateMaximumX, interval.maximumX) ||
-                (candidateX > interval.minimumX && candidateX < interval.maximumX) ||
-                (interval.sourceX > candidateMinimumX && interval.sourceX < candidateMaximumX)),
-          );
-        const slotKey = JSON.stringify([rank, Math.min(sourceIndex, sourceIndex + direction)]);
-        if (
-          !Number.isFinite(candidateX) ||
-          !clearsSource ||
-          collidesWithCard ||
-          overlapsAnotherChildRoute ||
-          occupiedLocalSingleSlotKeys.has(slotKey)
-        ) {
-          return;
-        }
-        externalXByFamilyId.set(family.node.id, candidateX);
-        localSingleFamilyIds.add(family.node.id);
-        occupiedLocalSingleSlotKeys.add(slotKey);
-      });
-    (['left', 'right'] as const).forEach((side) => {
-      selectedFamilyRelations
-        .filter(
-          (family) => externalSideByFamilyId.get(family.node.id) === side && !localSingleFamilyIds.has(family.node.id),
-        )
-        .sort(
-          (left, right) =>
-            (externalRankSpanByFamilyId.get(left.node.id) ?? 0) -
-              (externalRankSpanByFamilyId.get(right.node.id) ?? 0) ||
-            (left.node.id < right.node.id ? -1 : left.node.id > right.node.id ? 1 : 0),
-        )
-        .forEach((family, index) => {
-          const distance = Math.max(4, this.#settings.horizontalGap) + index * 48;
-          externalXByFamilyId.set(
-            family.node.id,
-            side === 'left' ? individualLeft - distance : individualRight + distance,
-          );
-        });
-    });
+      alignmentSweep += 1;
+    }
 
-    const externalFamilyIdsByRank = new Map<number, GraphNodeId[]>();
-    selectedFamilyRelations
-      .filter((family) => externalSideByFamilyId.has(family.node.id) && !localSingleFamilyIds.has(family.node.id))
-      .forEach((family) => {
-        const partnerRanks = new Set(
-          family.partners.reduce<number[]>((result, partnerId) => {
-            if (!individualPositions.has(partnerId)) return result;
-            const rank = ranksByNodeId.get(partnerId);
-            if (rank !== undefined) result.push(rank);
-            return result;
-          }, []),
-        );
-        partnerRanks.forEach((rank) => {
-          const familyIds = externalFamilyIdsByRank.get(rank) ?? [];
-          familyIds.push(family.node.id);
-          externalFamilyIdsByRank.set(rank, familyIds);
-        });
-      });
-    const externalRouteLaneByFamilyAndRank = new Map<string, number>();
-    externalFamilyIdsByRank.forEach((familyIds, rank) => {
-      familyIds
-        .sort((left, right) => {
-          const leftX = externalXByFamilyId.get(left) ?? 0;
-          const rightX = externalXByFamilyId.get(right) ?? 0;
-          const leftDistance = Math.min(Math.abs(leftX - individualLeft), Math.abs(leftX - individualRight));
-          const rightDistance = Math.min(Math.abs(rightX - individualLeft), Math.abs(rightX - individualRight));
-          return leftDistance - rightDistance || (left < right ? -1 : left > right ? 1 : 0);
-        })
-        .forEach((familyId, lane) => externalRouteLaneByFamilyAndRank.set(JSON.stringify([familyId, rank]), lane));
-    });
-
-    const memberIdsByFamilyId = new Map(
-      selectedFamilyRelations.map((family) => [
-        family.node.id,
-        new Set([...family.partners, ...family.children].filter((nodeId) => individualPositions.has(nodeId))),
+    const absoluteXByOccurrenceId = new Map(
+      Array.from(occurrenceById.keys()).map((occurrenceId) => [
+        occurrenceId,
+        (unitCenterXById.get(unitIdByOccurrenceId.get(occurrenceId) ?? '') ?? 0) +
+          (localXByOccurrenceId.get(occurrenceId) ?? 0),
       ]),
     );
-    const childRouteIntervalsByRank = new Map<
+    const absoluteXByFamilyId = new Map(
+      selectedFamilyRelations.map((family) => [
+        family.node.id,
+        (unitCenterXById.get(unitIdByFamilyId.get(family.node.id) ?? '') ?? 0) +
+          (localXByFamilyId.get(family.node.id) ?? 0),
+      ]),
+    );
+    const childIntervalsByRank = new Map<
       number,
-      Array<{
-        readonly familyId: GraphNodeId;
-        readonly sourceX: number;
-        readonly targets: readonly {
-          readonly childId: GraphNodeId;
-          readonly x: number;
-        }[];
-        readonly minimumX: number;
-        readonly maximumX: number;
-      }>
+      Array<{ readonly familyId: GraphNodeId; readonly minimumX: number; readonly maximumX: number }>
     >();
     selectedFamilyRelations.forEach((family) => {
-      const childPositions = family.children.reduce<Array<{ readonly x: number; readonly rank: number }>>(
-        (result, childId) => {
-          const position = individualPositions.get(childId);
-          const rank = ranksByNodeId.get(childId);
-          if (position && rank !== undefined) result.push({ x: position.x, rank });
-          return result;
-        },
-        [],
-      );
-      if (childPositions.length === 0) return;
-      const childRank = childPositions[0]?.rank;
-      if (childRank === undefined) return;
-      const partnerXs = family.partners.reduce<number[]>((result, partnerId) => {
-        const position = individualPositions.get(partnerId);
-        if (position) result.push(position.x);
+      const familyX = absoluteXByFamilyId.get(family.node.id);
+      if (familyX === undefined) return;
+      const childXs = family.children.reduce<number[]>((result, childId) => {
+        const occurrenceId = childOccurrenceIdByFamilyId.get(family.node.id)?.get(childId);
+        const x = occurrenceId === undefined ? undefined : absoluteXByOccurrenceId.get(occurrenceId);
+        if (x !== undefined) result.push(x);
         return result;
       }, []);
-      const targets = family.children.reduce<Array<{ readonly childId: GraphNodeId; readonly x: number }>>(
-        (result, childId) => {
-          const position = individualPositions.get(childId);
-          if (position) result.push({ childId, x: position.x });
-          return result;
-        },
-        [],
+      if (childXs.length === 0) return;
+      const childRank = family.children.reduce<number | undefined>((result, childId) => {
+        const occurrenceId = childOccurrenceIdByFamilyId.get(family.node.id)?.get(childId);
+        return result ?? (occurrenceId === undefined ? undefined : occurrenceById.get(occurrenceId)?.rank);
+      }, undefined);
+      if (childRank === undefined) return;
+      const intervalBounds = childXs.reduce(
+        (bounds, x) => ({ minimum: Math.min(bounds.minimum, x), maximum: Math.max(bounds.maximum, x) }),
+        { minimum: familyX, maximum: familyX },
       );
-      const childXs = targets.map(({ x }) => x);
-      const kind = familyKindById.get(family.node.id) ?? 'hidden';
-      const junctionX =
-        kind === 'hidden'
-          ? childXs.reduce((average, x, index) => average + (x - average) / (index + 1), 0)
-          : kind === 'simple'
-            ? partnerXs.reduce((average, x, index) => average + (x - average) / (index + 1), 0)
-            : (externalXByFamilyId.get(family.node.id) ?? width / 2);
-      const routeXs = [junctionX, ...childXs];
-      const intervals = childRouteIntervalsByRank.get(childRank) ?? [];
+      const intervals = childIntervalsByRank.get(childRank) ?? [];
       intervals.push({
         familyId: family.node.id,
-        sourceX: junctionX,
-        targets,
-        minimumX: routeXs.reduce((minimum, x) => Math.min(minimum, x), Number.POSITIVE_INFINITY),
-        maximumX: routeXs.reduce((maximum, x) => Math.max(maximum, x), Number.NEGATIVE_INFINITY),
+        minimumX: intervalBounds.minimum,
+        maximumX: intervalBounds.maximum,
       });
-      childRouteIntervalsByRank.set(childRank, intervals);
+      childIntervalsByRank.set(childRank, intervals);
     });
-    const childRouteLaneByFamilyId = new Map<GraphNodeId, number>();
-    const childRouteLaneCountByRank = new Map<number, number>();
-    const childRouteDetourTargetKeys = new Set<string>();
-    const childRouteDetourXByFamilyAndChildId = new Map<string, number>();
-    childRouteIntervalsByRank.forEach((intervals, rank) => {
-      const outgoingHigherFamilyIdsByFamilyId = new Map<GraphNodeId, Set<GraphNodeId>>(
-        intervals.map(({ familyId }) => [familyId, new Set<GraphNodeId>()]),
-      );
-      const lowerFamilyIdsByFamilyId = new Map<GraphNodeId, Set<GraphNodeId>>(
-        intervals.map(({ familyId }) => [familyId, new Set<GraphNodeId>()]),
-      );
-      const detourTargetKeys = new Set<string>();
-      const collinearPrecedenceCandidates = intervals.flatMap((sourceRoute) =>
-        intervals.flatMap((targetRoute) => {
-          const sourceMemberIds = memberIdsByFamilyId.get(sourceRoute.familyId) ?? new Set();
-          const targetMemberIds = memberIdsByFamilyId.get(targetRoute.familyId) ?? new Set();
-          const related = Array.from(sourceMemberIds).some((nodeId) => targetMemberIds.has(nodeId));
-          return sourceRoute.familyId === targetRoute.familyId || related
-            ? []
-            : targetRoute.targets
-                .filter(
-                  ({ x }) =>
-                    Math.abs(x - sourceRoute.sourceX) <=
-                    Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(sourceRoute.sourceX)) * 8,
-                )
-                .map(({ childId }) => ({
-                  higherFamilyId: sourceRoute.familyId,
-                  lowerFamilyId: targetRoute.familyId,
-                  targetChildId: childId,
-                }));
-        }),
-      );
-      collinearPrecedenceCandidates
+    const childLaneByFamilyId = new Map<GraphNodeId, number>();
+    const childLaneCountByRank = new Map<number, number>();
+    childIntervalsByRank.forEach((intervals, rank) => {
+      const maximumXByLane: number[] = [];
+      intervals
         .sort(
           (left, right) =>
-            (left.lowerFamilyId < right.lowerFamilyId ? -1 : left.lowerFamilyId > right.lowerFamilyId ? 1 : 0) ||
-            (left.higherFamilyId < right.higherFamilyId ? -1 : left.higherFamilyId > right.higherFamilyId ? 1 : 0) ||
-            (left.targetChildId < right.targetChildId ? -1 : left.targetChildId > right.targetChildId ? 1 : 0),
-        )
-        .forEach(({ higherFamilyId, lowerFamilyId, targetChildId }) => {
-          const targetKey = JSON.stringify([lowerFamilyId, targetChildId]);
-          if (detourTargetKeys.has(targetKey)) return;
-          const pendingFamilyIds = [higherFamilyId];
-          const visitedFamilyIds = new Set<GraphNodeId>();
-          let createsCycle = false;
-          while (pendingFamilyIds.length > 0 && !createsCycle) {
-            const currentFamilyId = pendingFamilyIds.pop();
-            if (currentFamilyId === undefined || visitedFamilyIds.has(currentFamilyId)) continue;
-            if (currentFamilyId === lowerFamilyId) {
-              createsCycle = true;
-              continue;
-            }
-            visitedFamilyIds.add(currentFamilyId);
-            Array.from(outgoingHigherFamilyIdsByFamilyId.get(currentFamilyId) ?? [])
-              .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-              .forEach((familyId) => pendingFamilyIds.push(familyId));
-          }
-          if (createsCycle) {
-            detourTargetKeys.add(targetKey);
-            return;
-          }
-          outgoingHigherFamilyIdsByFamilyId.get(lowerFamilyId)?.add(higherFamilyId);
-          lowerFamilyIdsByFamilyId.get(higherFamilyId)?.add(lowerFamilyId);
-        });
-
-      detourTargetKeys.forEach((targetKey) => childRouteDetourTargetKeys.add(targetKey));
-      const routedIntervals = intervals.map((interval) => {
-        const routeXs = [
-          interval.sourceX,
-          ...interval.targets.flatMap(({ childId, x }) => {
-            const targetKey = JSON.stringify([interval.familyId, childId]);
-            const aligned =
-              Math.abs(interval.sourceX - x) <=
-              Number.EPSILON * Math.max(1, Math.abs(interval.sourceX), Math.abs(x)) * 8;
-            if (!detourTargetKeys.has(targetKey) || !aligned) return [x];
-            const direction = interval.familyId < childId ? -1 : 1;
-            return [x, x + direction * Math.min(this.#settings.nodeWidth / 2, 4)];
-          }),
-        ];
-        return {
-          ...interval,
-          minimumX: routeXs.reduce((minimum, x) => Math.min(minimum, x), Number.POSITIVE_INFINITY),
-          maximumX: routeXs.reduce((maximum, x) => Math.max(maximum, x), Number.NEGATIVE_INFINITY),
-        };
-      });
-      const intervalByFamilyId = new Map(routedIntervals.map((interval) => [interval.familyId, interval] as const));
-      const indegreeByFamilyId = new Map(
-        routedIntervals.map(({ familyId }) => [familyId, lowerFamilyIdsByFamilyId.get(familyId)?.size ?? 0] as const),
-      );
-      const availableIntervals = routedIntervals
-        .filter(({ familyId }) => (indegreeByFamilyId.get(familyId) ?? 0) === 0)
-        .sort(
-          (left, right) =>
-            right.minimumX - left.minimumX ||
-            right.maximumX - left.maximumX ||
+            left.minimumX - right.minimumX ||
+            left.maximumX - right.maximumX ||
             (left.familyId < right.familyId ? -1 : left.familyId > right.familyId ? 1 : 0),
-        );
-      const orderedIntervals: typeof intervals = [];
-      while (availableIntervals.length > 0) {
-        const interval = availableIntervals.shift();
-        if (!interval) continue;
-        orderedIntervals.push(interval);
-        Array.from(outgoingHigherFamilyIdsByFamilyId.get(interval.familyId) ?? [])
-          .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-          .forEach((familyId) => {
-            const indegree = (indegreeByFamilyId.get(familyId) ?? 0) - 1;
-            indegreeByFamilyId.set(familyId, indegree);
-            if (indegree !== 0) return;
-            const available = intervalByFamilyId.get(familyId);
-            if (!available) return;
-            availableIntervals.push(available);
-            availableIntervals.sort(
-              (left, right) =>
-                right.minimumX - left.minimumX ||
-                right.maximumX - left.maximumX ||
-                (left.familyId < right.familyId ? -1 : left.familyId > right.familyId ? 1 : 0),
-            );
-          });
-      }
-
-      const intervalsByLane: (typeof intervals)[] = [];
-      orderedIntervals.forEach((interval) => {
-        const minimumLane = Array.from(lowerFamilyIdsByFamilyId.get(interval.familyId) ?? []).reduce(
-          (minimum, familyId) => Math.max(minimum, (childRouteLaneByFamilyId.get(familyId) ?? -1) + 1),
-          0,
-        );
-        let lane = minimumLane;
-        while (
-          (intervalsByLane[lane] ?? []).some(
-            (assigned) => !(assigned.maximumX + 8 < interval.minimumX || interval.maximumX + 8 < assigned.minimumX),
-          )
-        ) {
-          lane += 1;
-        }
-        const laneIntervals = intervalsByLane[lane] ?? [];
-        laneIntervals.push(interval);
-        intervalsByLane[lane] = laneIntervals;
-        childRouteLaneByFamilyId.set(interval.familyId, lane);
-      });
-      childRouteLaneCountByRank.set(rank, intervalsByLane.length);
-    });
-
-    let accumulatedVerticalClearance = 0;
-    ranks.forEach((rank, index) => {
-      if (index > 0) {
-        const laneCount = (externalFamilyIdsByRank.get(rank)?.length ?? 0) + (childRouteLaneCountByRank.get(rank) ?? 0);
-        const requiredClearance = laneCount === 0 ? 0 : 24 + (laneCount - 1) * 12;
-        accumulatedVerticalClearance += Math.max(0, requiredClearance - this.#settings.generationGap);
-      }
-      if (accumulatedVerticalClearance === 0) return;
-      (rows.get(rank) ?? []).forEach((nodeId) => {
-        const position = individualPositions.get(nodeId);
-        if (position) {
-          individualPositions.set(nodeId, {
-            x: position.x,
-            y: position.y + accumulatedVerticalClearance,
-          });
-        }
-      });
-    });
-
-    const childBusYByFamilyId = new Map<GraphNodeId, number>();
-    const familyPositions = new Map<GraphNodeId, { readonly x: number; readonly y: number }>();
-    selectedFamilyRelations.forEach((family) => {
-      const partnerPositions = family.partners.reduce<Array<{ readonly x: number; readonly y: number }>>(
-        (result, partnerId) => {
-          const position = individualPositions.get(partnerId);
-          if (position) result.push(position);
-          return result;
-        },
-        [],
-      );
-      const childPositions = family.children.reduce<Array<{ readonly x: number; readonly y: number }>>(
-        (result, childId) => {
-          const position = individualPositions.get(childId);
-          if (position) result.push(position);
-          return result;
-        },
-        [],
-      );
-      const kind = familyKindById.get(family.node.id) ?? 'hidden';
-      const childRank = family.children.reduce<number | undefined>((result, childId) => {
-        if (result !== undefined || !individualPositions.has(childId)) return result;
-        return ranksByNodeId.get(childId);
-      }, undefined);
-      if (childPositions.length > 0 && childRank !== undefined) {
-        const lane =
-          (externalFamilyIdsByRank.get(childRank)?.length ?? 0) + (childRouteLaneByFamilyId.get(family.node.id) ?? 0);
-        const minimumChildY = childPositions.reduce(
-          (minimum, position) => Math.min(minimum, position.y),
-          Number.POSITIVE_INFINITY,
-        );
-        childBusYByFamilyId.set(family.node.id, minimumChildY - this.#settings.nodeHeight / 2 - 12 - lane * 12);
-      }
-      if (kind === 'hidden') {
-        const busY = childBusYByFamilyId.get(family.node.id) ?? 0;
-        const x =
-          childPositions.length > 0
-            ? childPositions.reduce((average, position, index) => average + (position.x - average) / (index + 1), 0)
-            : width / 2;
-        familyPositions.set(family.node.id, { x, y: busY - 16 });
-        return;
-      }
-      const x =
-        kind === 'simple'
-          ? partnerPositions.reduce((average, position, index) => average + (position.x - average) / (index + 1), 0)
-          : (externalXByFamilyId.get(family.node.id) ?? width / 2);
-      const y = partnerPositions.reduce((maximum, position) => Math.max(maximum, position.y), 0);
-      familyPositions.set(family.node.id, { x, y });
-    });
-
-    const childRoutes = selectedFamilyRelations.flatMap((family) => {
-      const source = familyPositions.get(family.node.id);
-      const busY = childBusYByFamilyId.get(family.node.id);
-      if (!source || busY === undefined) return [];
-      return family.children.reduce<
-        Array<{
-          readonly familyId: GraphNodeId;
-          readonly childId: GraphNodeId;
-          readonly sourceX: number;
-          readonly sourceY: number;
-          readonly busY: number;
-          readonly targetX: number;
-          readonly targetY: number;
-        }>
-      >((result, childId) => {
-        const target = individualPositions.get(childId);
-        if (!target) return result;
-        result.push({
-          familyId: family.node.id,
-          childId,
-          sourceX: source.x,
-          sourceY: source.y,
-          busY,
-          targetX: target.x,
-          targetY: target.y,
+        )
+        .forEach((interval) => {
+          const reusableLane = maximumXByLane.findIndex((maximumX) => maximumX + 8 < interval.minimumX);
+          const lane = reusableLane === -1 ? maximumXByLane.length : reusableLane;
+          maximumXByLane[lane] = interval.maximumX;
+          childLaneByFamilyId.set(interval.familyId, lane);
         });
+      childLaneCountByRank.set(rank, maximumXByLane.length);
+    });
+    const rowCenterYByRank = new Map<number, number>();
+    let rowCenterY = this.#settings.padding + this.#settings.nodeHeight / 2;
+    ranks.forEach((rank, index) => {
+      const previousRank = ranks[index - 1];
+      if (previousRank !== undefined) {
+        let step = previousRank + 1;
+        while (step <= rank) {
+          const laneCount = step === rank ? (childLaneCountByRank.get(rank) ?? 0) : 0;
+          rowCenterY +=
+            this.#settings.nodeHeight + Math.max(this.#settings.generationGap, 20 + Math.max(0, laneCount - 1) * 10);
+          step += 1;
+        }
+      }
+      rowCenterYByRank.set(rank, rowCenterY);
+    });
+    const childBusYByFamilyId = new Map<GraphNodeId, number>();
+    selectedFamilyRelations.forEach((family) => {
+      const targetRank = family.children.reduce<number | undefined>((result, childId) => {
+        const occurrenceId = childOccurrenceIdByFamilyId.get(family.node.id)?.get(childId);
+        return result ?? (occurrenceId === undefined ? undefined : occurrenceById.get(occurrenceId)?.rank);
+      }, undefined);
+      if (targetRank === undefined) return;
+      const familyRank = activeRankByFamilyId.get(family.node.id) ?? family.node.lineageDepth;
+      const familyRowY = rowCenterYByRank.get(familyRank);
+      const targetRowY = rowCenterYByRank.get(targetRank);
+      if (familyRowY === undefined || targetRowY === undefined) return;
+      const lane = childLaneByFamilyId.get(family.node.id) ?? 0;
+      const laneCount = Math.max(1, childLaneCountByRank.get(targetRank) ?? 1);
+      const gapStartY = familyRowY + this.#settings.nodeHeight / 2;
+      const gapEndY = targetRowY - this.#settings.nodeHeight / 2;
+      childBusYByFamilyId.set(family.node.id, gapStartY + ((gapEndY - gapStartY) * (lane + 1)) / (laneCount + 1));
+    });
+
+    const draftIndividuals = Array.from(occurrenceById.values()).map((occurrence) => ({
+      occurrenceId: occurrence.occurrenceId,
+      nodeId: occurrence.nodeId,
+      canonical: occurrence.canonical,
+      rank: occurrence.rank,
+      x: absoluteXByOccurrenceId.get(occurrence.occurrenceId) ?? 0,
+      y: rowCenterYByRank.get(occurrence.rank) ?? rowCenterY,
+    }));
+    const individualPositionByOccurrenceId = new Map(
+      draftIndividuals.map((occurrence) => [occurrence.occurrenceId, occurrence] as const),
+    );
+    const familyOccurrenceIdByNodeId = new Map(
+      selectedFamilyRelations.map(
+        (family) => [family.node.id, `occurrence:${JSON.stringify(['family', family.node.id])}`] as const,
+      ),
+    );
+    const draftFamilies = selectedFamilyRelations.map((family) => {
+      const partnerOccurrenceIds = partnerOccurrenceIdsByFamilyId.get(family.node.id) ?? [];
+      const childOccurrenceIds = family.children.reduce<string[]>((result, childId) => {
+        const occurrenceId = childOccurrenceIdByFamilyId.get(family.node.id)?.get(childId);
+        if (occurrenceId !== undefined && individualPositionByOccurrenceId.has(occurrenceId)) result.push(occurrenceId);
         return result;
       }, []);
+      const rowY =
+        rowCenterYByRank.get(activeRankByFamilyId.get(family.node.id) ?? family.node.lineageDepth) ?? rowCenterY;
+      return {
+        occurrenceId: familyOccurrenceIdByNodeId.get(family.node.id) as string,
+        nodeId: family.node.id,
+        partnerOccurrenceIds,
+        childOccurrenceIds,
+        x: absoluteXByFamilyId.get(family.node.id) ?? 0,
+        y:
+          partnerOccurrenceIds.length === 0 && childOccurrenceIds.length > 0
+            ? (childBusYByFamilyId.get(family.node.id) ?? rowY)
+            : rowY,
+      };
     });
-    const childRouteByKey = new Map(
-      childRoutes.map((route) => [JSON.stringify([route.familyId, route.childId]), route] as const),
-    );
-    const childSourceRoutes = Array.from(
-      childRoutes
-        .reduce<Map<GraphNodeId, (typeof childRoutes)[number]>>((result, route) => {
-          if (!result.has(route.familyId)) result.set(route.familyId, route);
-          return result;
-        }, new Map())
-        .values(),
-    );
-    const verticalChildRouteLegs: Array<{
-      readonly kind: 'source' | 'target';
-      readonly familyId: GraphNodeId;
-      readonly targetKey: string;
-      readonly x: number;
-      readonly minimumY: number;
-      readonly maximumY: number;
-    }> = [];
-    childSourceRoutes.forEach((route) => {
-      const minimumY = Math.min(route.sourceY, route.busY);
-      const maximumY = Math.max(route.sourceY, route.busY);
-      if (minimumY >= maximumY) return;
-      verticalChildRouteLegs.push({
-        kind: 'source',
-        familyId: route.familyId,
-        targetKey: '',
-        x: route.sourceX,
-        minimumY,
-        maximumY,
-      });
-    });
-    childRoutes.forEach((route) => {
-      const targetKey = JSON.stringify([route.familyId, route.childId]);
-      const targetVisibleY = route.targetY - this.#settings.nodeHeight / 2;
-      const minimumY = Math.min(route.busY, targetVisibleY);
-      const maximumY = Math.max(route.busY, targetVisibleY);
-      if (minimumY >= maximumY) return;
-      verticalChildRouteLegs.push({
-        kind: 'target',
-        familyId: route.familyId,
-        targetKey,
-        x: route.targetX,
-        minimumY,
-        maximumY,
-      });
-    });
-
-    const detourTargetKeys = new Set(childRouteDetourTargetKeys);
-    const detourSourceFamilyIds = new Set<GraphNodeId>();
-    const verticalChildRouteLegGroups = verticalChildRouteLegs
-      .sort(
-        (left, right) =>
-          left.x - right.x ||
-          left.minimumY - right.minimumY ||
-          left.maximumY - right.maximumY ||
-          (left.kind < right.kind ? -1 : left.kind > right.kind ? 1 : 0) ||
-          (left.familyId < right.familyId ? -1 : left.familyId > right.familyId ? 1 : 0) ||
-          (left.targetKey < right.targetKey ? -1 : left.targetKey > right.targetKey ? 1 : 0),
-      )
-      .reduce<Array<typeof verticalChildRouteLegs>>((groups, leg) => {
-        const group = groups[groups.length - 1];
-        const previousX = group?.[group.length - 1]?.x;
-        const tolerance =
-          previousX === undefined ? 0 : Number.EPSILON * Math.max(1, Math.abs(previousX), Math.abs(leg.x)) * 8;
-        if (!group || previousX === undefined || Math.abs(leg.x - previousX) > tolerance) {
-          groups.push([leg]);
-        } else {
-          group.push(leg);
-        }
-        return groups;
-      }, []);
-    verticalChildRouteLegGroups.forEach((legs) => {
-      const activeLegs: typeof legs = [];
-      legs
-        .sort(
-          (left, right) =>
-            left.minimumY - right.minimumY ||
-            left.maximumY - right.maximumY ||
-            (left.kind < right.kind ? -1 : left.kind > right.kind ? 1 : 0) ||
-            (left.familyId < right.familyId ? -1 : left.familyId > right.familyId ? 1 : 0) ||
-            (left.targetKey < right.targetKey ? -1 : left.targetKey > right.targetKey ? 1 : 0),
-        )
-        .forEach((leg) => {
-          const retainedLegs = activeLegs.filter((active) => active.maximumY > leg.minimumY);
-          activeLegs.splice(0, activeLegs.length, ...retainedLegs);
-          retainedLegs.forEach((active) => {
-            if (active.familyId === leg.familyId) return;
-            const activeMemberIds = memberIdsByFamilyId.get(active.familyId) ?? new Set();
-            const memberIds = memberIdsByFamilyId.get(leg.familyId) ?? new Set();
-            if (Array.from(activeMemberIds).some((nodeId) => memberIds.has(nodeId))) return;
-            if (active.kind === 'target' && leg.kind === 'target') {
-              detourTargetKeys.add(active.targetKey < leg.targetKey ? leg.targetKey : active.targetKey);
-              return;
-            }
-            if (active.kind === 'target' || leg.kind === 'target') {
-              detourTargetKeys.add(active.kind === 'target' ? active.targetKey : leg.targetKey);
-              return;
-            }
-            detourSourceFamilyIds.add(active.familyId < leg.familyId ? leg.familyId : active.familyId);
-          });
-          activeLegs.push(leg);
-        });
-    });
-
-    const occupiedChildRouteXs = [
-      ...childSourceRoutes.map(({ sourceX }) => sourceX),
-      ...childRoutes.map(({ targetX }) => targetX),
-    ];
-    const childRouteSourceDetourXByFamilyId = new Map<GraphNodeId, number>();
-    const childSourceRouteByFamilyId = new Map(childSourceRoutes.map((route) => [route.familyId, route] as const));
-    Array.from(detourSourceFamilyIds)
-      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-      .forEach((familyId) => {
-        const route = childSourceRouteByFamilyId.get(familyId);
-        if (!route) return;
-        const direction = route.familyId < route.childId ? -1 : 1;
-        const candidateCount = occupiedChildRouteXs.length + 2;
-        let attempt = 0;
-        let detourX: number | undefined;
-        while (attempt < candidateCount && detourX === undefined) {
-          const candidate = route.sourceX + direction * 3 * ((candidateCount - attempt) / (candidateCount + 1));
-          if (
-            Number.isFinite(candidate) &&
-            !occupiedChildRouteXs.some(
-              (x) => Math.abs(x - candidate) <= Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(candidate)) * 8,
-            )
-          ) {
-            detourX = candidate;
-          }
-          attempt += 1;
-        }
-        if (detourX === undefined) {
-          throw new KinshipGraphError(
-            'INVALID_OPTIONS',
-            'The configured geometry cannot represent a collision-free child route.',
-          );
-        }
-        childRouteSourceDetourXByFamilyId.set(familyId, detourX);
-        occupiedChildRouteXs.push(detourX);
-      });
-    Array.from(detourTargetKeys)
-      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-      .forEach((targetKey) => {
-        const route = childRouteByKey.get(targetKey);
-        if (!route) return;
-        const aligned =
-          Math.abs(route.sourceX - route.targetX) <=
-          Number.EPSILON * Math.max(1, Math.abs(route.sourceX), Math.abs(route.targetX)) * 8;
-        const direction = aligned ? (route.familyId < route.childId ? -1 : 1) : route.sourceX < route.targetX ? -1 : 1;
-        const maximumOffset = aligned
-          ? Math.min(this.#settings.nodeWidth / 2, 4)
-          : Math.min(this.#settings.nodeWidth / 2, Math.abs(route.sourceX - route.targetX));
-        const candidateCount = occupiedChildRouteXs.length + 2;
-        let attempt = 0;
-        let detourX: number | undefined;
-        while (attempt < candidateCount && detourX === undefined) {
-          const candidate =
-            route.targetX + direction * maximumOffset * ((candidateCount - attempt) / (candidateCount + 1));
-          if (
-            Number.isFinite(candidate) &&
-            !occupiedChildRouteXs.some(
-              (x) => Math.abs(x - candidate) <= Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(candidate)) * 8,
-            )
-          ) {
-            detourX = candidate;
-          }
-          attempt += 1;
-        }
-        if (detourX === undefined) {
-          throw new KinshipGraphError(
-            'INVALID_OPTIONS',
-            'The configured geometry cannot represent a collision-free child route.',
-          );
-        }
-        childRouteDetourXByFamilyAndChildId.set(targetKey, detourX);
-        occupiedChildRouteXs.push(detourX);
-      });
-
-    const edgePointsById = new Map<string, readonly { readonly x: number; readonly y: number }[]>();
-    const familyPositionsByY = new Map<number, Array<{ readonly familyId: GraphNodeId; readonly x: number }>>();
-    familyPositions.forEach((position, familyId) => {
-      const positions = familyPositionsByY.get(position.y) ?? [];
-      positions.push({ familyId, x: position.x });
-      familyPositionsByY.set(position.y, positions);
-    });
-    componentEdges.forEach((edge) => {
+    const familyPositionByNodeId = new Map(draftFamilies.map((family) => [family.nodeId, family] as const));
+    const draftEdges = componentEdges.map((edge) => {
+      const occurrenceId = `occurrence:${JSON.stringify(['edge', edge.id])}`;
       if (edge.kind === 'partner') {
-        const source = individualPositions.get(edge.sourceNodeId);
-        const target = familyPositions.get(edge.targetNodeId);
-        if (!source || !target) return;
-        const kind = familyKindById.get(edge.targetNodeId);
-        const sourceRank = ranksByNodeId.get(edge.sourceNodeId);
-        const lane =
-          sourceRank === undefined
-            ? 0
-            : (externalRouteLaneByFamilyAndRank.get(JSON.stringify([edge.targetNodeId, sourceRank])) ?? 0);
-        const corridorY = source.y - this.#settings.nodeHeight / 2 - 12 - lane * 12;
-        const side = externalSideByFamilyId.get(edge.targetNodeId);
-        const sourceIndex = rowIndexByNodeId.get(edge.sourceNodeId);
-        const sourceRow = sourceRank === undefined ? undefined : rows.get(sourceRank);
-        const hasInterveningFamily = (familyPositionsByY.get(source.y) ?? []).some(
-          ({ familyId, x }) =>
-            familyId !== edge.targetNodeId && x > Math.min(source.x, target.x) && x < Math.max(source.x, target.x),
+        const family = familyPositionByNodeId.get(edge.targetNodeId);
+        const partnerOccurrenceIds = partnerOccurrenceIdsByFamilyId.get(edge.targetNodeId) ?? [];
+        const sourceOccurrenceId = partnerOccurrenceIds.find(
+          (candidateOccurrenceId) => occurrenceById.get(candidateOccurrenceId)?.nodeId === edge.sourceNodeId,
         );
-        const isSafeSingle =
-          kind === 'single' &&
-          !hasInterveningFamily &&
-          (localSingleFamilyIds.has(edge.targetNodeId) ||
-            (side !== undefined &&
-              sourceIndex !== undefined &&
-              sourceRow !== undefined &&
-              (externalRouteCountBySourceAndSide.get(JSON.stringify([edge.sourceNodeId, side])) ?? 0) === 1 &&
-              (side === 'left' ? sourceIndex === 0 : sourceIndex === sourceRow.length - 1)));
-        const points =
-          kind === 'simple' || isSafeSingle
-            ? [
-                { x: source.x, y: source.y },
-                { x: target.x, y: target.y },
-              ]
-            : [
-                { x: source.x, y: source.y },
-                { x: source.x, y: corridorY },
-                { x: target.x, y: corridorY },
-                { x: target.x, y: target.y },
-              ];
-        edgePointsById.set(edge.id, points);
-        return;
+        const source =
+          sourceOccurrenceId === undefined ? undefined : individualPositionByOccurrenceId.get(sourceOccurrenceId);
+        if (!family || !sourceOccurrenceId || !source) {
+          throw new KinshipGraphError('INVALID_EDGE', 'A partner edge has no visible occurrence.', {
+            edgeId: edge.id,
+          });
+        }
+        return {
+          occurrenceId,
+          edge,
+          sourceOccurrenceId,
+          targetOccurrenceId: family.occurrenceId,
+          points: [
+            { x: source.x, y: source.y },
+            { x: family.x, y: family.y },
+          ],
+        };
       }
-      const source = familyPositions.get(edge.sourceNodeId);
-      const target = individualPositions.get(edge.targetNodeId);
-      if (!source || !target) return;
-      const childBusY = childBusYByFamilyId.get(edge.sourceNodeId) ?? target.y - this.#settings.nodeHeight / 2 - 12;
-      const sourceX = childRouteSourceDetourXByFamilyId.get(edge.sourceNodeId) ?? source.x;
-      const targetX =
-        childRouteDetourXByFamilyAndChildId.get(JSON.stringify([edge.sourceNodeId, edge.targetNodeId])) ?? target.x;
-      edgePointsById.set(edge.id, [
-        { x: source.x, y: source.y },
-        { x: sourceX, y: source.y },
-        { x: sourceX, y: childBusY },
-        { x: targetX, y: childBusY },
-        { x: targetX, y: target.y },
-        { x: target.x, y: target.y },
-      ]);
+      const family = familyPositionByNodeId.get(edge.sourceNodeId);
+      const targetOccurrenceId = childOccurrenceIdByFamilyId.get(edge.sourceNodeId)?.get(edge.targetNodeId);
+      const target =
+        targetOccurrenceId === undefined ? undefined : individualPositionByOccurrenceId.get(targetOccurrenceId);
+      if (!family || !targetOccurrenceId || !target) {
+        throw new KinshipGraphError('INVALID_EDGE', 'A child edge has no visible occurrence.', {
+          edgeId: edge.id,
+        });
+      }
+      const busY = childBusYByFamilyId.get(edge.sourceNodeId) ?? family.y;
+      return {
+        occurrenceId,
+        edge,
+        sourceOccurrenceId: family.occurrenceId,
+        targetOccurrenceId,
+        points: [
+          { x: family.x, y: family.y },
+          { x: family.x, y: busY },
+          { x: target.x, y: busY },
+          { x: target.x, y: target.y },
+        ],
+      };
     });
 
     let minimumVisualX = Number.POSITIVE_INFINITY;
     let maximumVisualX = Number.NEGATIVE_INFINITY;
     let minimumVisualY = Number.POSITIVE_INFINITY;
     let maximumVisualY = Number.NEGATIVE_INFINITY;
-    individualPositions.forEach((position) => {
+    draftIndividuals.forEach((position) => {
       minimumVisualX = Math.min(minimumVisualX, position.x - this.#settings.nodeWidth / 2 - 2);
       maximumVisualX = Math.max(maximumVisualX, position.x + this.#settings.nodeWidth / 2 + 2);
       minimumVisualY = Math.min(minimumVisualY, position.y - this.#settings.nodeHeight / 2 - 2);
       maximumVisualY = Math.max(maximumVisualY, position.y + this.#settings.nodeHeight / 2 + 2);
     });
-    selectedFamilyRelations.forEach((family) => {
-      const position = familyPositions.get(family.node.id);
-      if (!position) return;
-      minimumVisualX = Math.min(
-        minimumVisualX,
-        position.x - (family.node.missingParentRoles.includes('father') ? 40 : 4),
-      );
-      maximumVisualX = Math.max(
-        maximumVisualX,
-        position.x + (family.node.missingParentRoles.includes('mother') ? 40 : 4),
-      );
+    draftFamilies.forEach((position) => {
+      minimumVisualX = Math.min(minimumVisualX, position.x - 4);
+      maximumVisualX = Math.max(maximumVisualX, position.x + 4);
       minimumVisualY = Math.min(minimumVisualY, position.y - 4);
       maximumVisualY = Math.max(maximumVisualY, position.y + 4);
     });
-    edgePointsById.forEach((points) =>
-      points.forEach((point) => {
+    draftEdges.forEach((edge) =>
+      edge.points.forEach((point) => {
         minimumVisualX = Math.min(minimumVisualX, point.x - 4);
         maximumVisualX = Math.max(maximumVisualX, point.x + 4);
         minimumVisualY = Math.min(minimumVisualY, point.y - 4);
         maximumVisualY = Math.max(maximumVisualY, point.y + 4);
       }),
     );
+    if (![minimumVisualX, maximumVisualX, minimumVisualY, maximumVisualY].every(Number.isFinite)) {
+      minimumVisualX = 0;
+      maximumVisualX = 0;
+      minimumVisualY = 0;
+      maximumVisualY = 0;
+    }
     const horizontalShift = this.#settings.padding - minimumVisualX;
     const verticalShift = this.#settings.padding - minimumVisualY;
-    const normalizedIndividualPositions = new Map(
-      Array.from(individualPositions.entries()).map(([nodeId, position]) => [
-        nodeId,
-        { x: position.x + horizontalShift, y: position.y + verticalShift },
-      ]),
-    );
-    const normalizedFamilyPositions = new Map(
-      Array.from(familyPositions.entries()).map(([nodeId, position]) => [
-        nodeId,
-        { x: position.x + horizontalShift, y: position.y + verticalShift },
-      ]),
-    );
-    const normalizedEdgePointsById = new Map(
-      Array.from(edgePointsById.entries()).map(([edgeId, points]) => [
-        edgeId,
-        points.map((point) => ({ x: point.x + horizontalShift, y: point.y + verticalShift })),
-      ]),
-    );
+    const normalizedIndividuals = draftIndividuals.map((occurrence) => ({
+      ...occurrence,
+      x: occurrence.x + horizontalShift,
+      y: occurrence.y + verticalShift,
+    }));
+    const normalizedFamilies = draftFamilies.map((family) => ({
+      ...family,
+      x: family.x + horizontalShift,
+      y: family.y + verticalShift,
+    }));
+    const normalizedEdges = draftEdges.map((edge) => ({
+      ...edge,
+      points: edge.points.map((point) => ({
+        x: point.x + horizontalShift,
+        y: point.y + verticalShift,
+      })),
+    }));
     const normalizedWidth = maximumVisualX - minimumVisualX + this.#settings.padding * 2;
     const normalizedHeight = maximumVisualY - minimumVisualY + this.#settings.padding * 2;
-    const individualCoordinatesAreFinite = Array.from(normalizedIndividualPositions.values()).every(({ x, y }) =>
-      [x, y].every(Number.isFinite),
-    );
-    const familyCoordinatesAreFinite = Array.from(normalizedFamilyPositions.values()).every(({ x, y }) =>
-      [x, y].every(Number.isFinite),
-    );
-    const edgeCoordinatesAreFinite = Array.from(normalizedEdgePointsById.values()).every((points) =>
-      points.every(({ x, y }) => [x, y].every(Number.isFinite)),
-    );
     if (
       ![horizontalShift, verticalShift, normalizedWidth, normalizedHeight].every(Number.isFinite) ||
-      !individualCoordinatesAreFinite ||
-      !familyCoordinatesAreFinite ||
-      !edgeCoordinatesAreFinite
+      !normalizedIndividuals.every(({ x, y }) => [x, y].every(Number.isFinite)) ||
+      !normalizedFamilies.every(({ x, y }) => [x, y].every(Number.isFinite)) ||
+      !normalizedEdges.every((edge) => edge.points.every(({ x, y }) => [x, y].every(Number.isFinite)))
     ) {
       throw new KinshipGraphError('INVALID_OPTIONS', 'The configured geometry produces non-finite layout coordinates.');
     }
-
     return {
       component,
       width: normalizedWidth,
       height: normalizedHeight,
-      individualPositions: normalizedIndividualPositions,
-      familyPositions: normalizedFamilyPositions,
-      edges: componentEdges,
-      edgePointsById: normalizedEdgePointsById,
+      individuals: normalizedIndividuals,
+      families: normalizedFamilies,
+      edges: normalizedEdges,
     };
   }
 }

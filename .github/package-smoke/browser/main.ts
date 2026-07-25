@@ -29,8 +29,10 @@ const container = document.querySelector<HTMLElement>('#graph');
 if (!container) {
   throw new Error('Packed browser consumer container is missing.');
 }
+const physicalCopyHost = document.createElement('div');
 const physicalCopyContainer = document.createElement('div');
-document.body.append(physicalCopyContainer);
+document.body.append(physicalCopyHost);
+physicalCopyHost.attachShadow({ mode: 'open' }).append(physicalCopyContainer);
 
 const renderer = new KinshipGraph(container, {
   zoom: false,
@@ -52,18 +54,18 @@ const instanceIds = [container, physicalCopyContainer].map((graphContainer) =>
 const clipReferences = [container, physicalCopyContainer].map(
   (graphContainer) =>
     graphContainer
-      .querySelector('text.kinship-graph__node-label')
+      .querySelector('image.kinship-graph__avatar')
       ?.getAttribute('clip-path')
       ?.match(/^url\(#(.+)\)$/u)?.[1],
 );
-const everyClipReferenceIsUniqueAndOwned = clipReferences.every(
-  (clipId, index) =>
-    Boolean(clipId) &&
-    document.querySelectorAll(`[id="${CSS.escape(String(clipId))}"]`).length === 1 &&
-    [container, physicalCopyContainer][index]
-      ?.querySelector('svg.kinship-graph')
-      ?.querySelector(`clipPath[id="${CSS.escape(String(clipId))}"]`) !== null,
-);
+const everyClipReferenceIsUniqueAndOwned =
+  clipReferences.every(
+    (clipId, index) =>
+      Boolean(clipId) &&
+      [container, physicalCopyContainer][index]
+        ?.querySelector('svg.kinship-graph')
+        ?.querySelector(`clipPath[id="${CSS.escape(String(clipId))}"]`) !== null,
+  ) && new Set(clipReferences).size === clipReferences.length;
 
 document.documentElement.dataset.packedGraphReady =
   layout.individuals.length === 1 &&

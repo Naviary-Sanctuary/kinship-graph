@@ -1,346 +1,301 @@
 import {
   KinshipGraph,
+  KinshipGraphError,
   type KinshipGraphData,
   type KinshipGraphIndividual,
   type KinshipGraphRenderInput,
 } from '../../src/index';
 
-const fullGraph = {
+const graph = {
   schemaVersion: 1,
   nodes: [
     {
-      id: 'individual:"father"',
+      id: 'individual:grandfather',
       kind: 'individual',
-      individualId: 'father',
+      individualId: 'grandfather',
       resolution: 'resolved',
       gender: 'male',
       lineageDepth: 0,
     },
     {
-      id: 'individual:"mother"',
+      id: 'individual:grandmother',
       kind: 'individual',
-      individualId: 'mother',
+      individualId: 'grandmother',
       resolution: 'resolved',
       gender: 'female',
       lineageDepth: 0,
     },
     {
-      id: 'individual:"child"',
+      id: 'individual:parent',
+      kind: 'individual',
+      individualId: 'parent',
+      resolution: 'resolved',
+      gender: 'male',
+      lineageDepth: 1,
+    },
+    {
+      id: 'individual:partner',
+      kind: 'individual',
+      individualId: 'partner',
+      resolution: 'resolved',
+      gender: 'female',
+      lineageDepth: 0,
+    },
+    {
+      id: 'individual:child',
       kind: 'individual',
       individualId: 'child',
       resolution: 'resolved',
       gender: 'unknown',
-      lineageDepth: 1,
+      lineageDepth: 2,
     },
     {
-      id: 'individual:"child-b"',
-      kind: 'individual',
-      individualId: 'child-b',
-      resolution: 'resolved',
-      gender: 'female',
-      lineageDepth: 1,
-    },
-    {
-      id: 'individual:"child-c"',
-      kind: 'individual',
-      individualId: 'child-c',
-      resolution: 'resolved',
-      gender: 'male',
-      lineageDepth: 1,
-    },
-    {
-      id: 'family:["father","mother"]',
+      id: 'family:founders',
       kind: 'family',
-      pairIds: ['pair-1'],
+      pairIds: ['pair-founders'],
       origin: 'both',
       missingParentRoles: [],
       lineageDepth: 0,
     },
+    {
+      id: 'family:parents',
+      kind: 'family',
+      pairIds: ['pair-parents'],
+      origin: 'both',
+      missingParentRoles: [],
+      lineageDepth: 1,
+    },
   ],
   edges: [
     {
-      id: 'edge:father',
+      id: 'partner:grandfather',
       kind: 'partner',
-      sourceNodeId: 'individual:"father"',
-      targetNodeId: 'family:["father","mother"]',
+      sourceNodeId: 'individual:grandfather',
+      targetNodeId: 'family:founders',
       role: 'male',
     },
     {
-      id: 'edge:mother',
+      id: 'partner:grandmother',
       kind: 'partner',
-      sourceNodeId: 'individual:"mother"',
-      targetNodeId: 'family:["father","mother"]',
+      sourceNodeId: 'individual:grandmother',
+      targetNodeId: 'family:founders',
       role: 'female',
     },
     {
-      id: 'edge:child',
+      id: 'child:parent',
       kind: 'child',
-      sourceNodeId: 'family:["father","mother"]',
-      targetNodeId: 'individual:"child"',
+      sourceNodeId: 'family:founders',
+      targetNodeId: 'individual:parent',
     },
     {
-      id: 'edge:child-b',
-      kind: 'child',
-      sourceNodeId: 'family:["father","mother"]',
-      targetNodeId: 'individual:"child-b"',
+      id: 'partner:parent',
+      kind: 'partner',
+      sourceNodeId: 'individual:parent',
+      targetNodeId: 'family:parents',
+      role: 'male',
     },
     {
-      id: 'edge:child-c',
+      id: 'partner:partner',
+      kind: 'partner',
+      sourceNodeId: 'individual:partner',
+      targetNodeId: 'family:parents',
+      role: 'female',
+    },
+    {
+      id: 'child:child',
       kind: 'child',
-      sourceNodeId: 'family:["father","mother"]',
-      targetNodeId: 'individual:"child-c"',
+      sourceNodeId: 'family:parents',
+      targetNodeId: 'individual:child',
     },
   ],
   components: [
     {
       id: 'component:family',
       nodeIds: [
-        'individual:"father"',
-        'individual:"mother"',
-        'individual:"child"',
-        'individual:"child-b"',
-        'individual:"child-c"',
-        'family:["father","mother"]',
+        'individual:grandfather',
+        'individual:grandmother',
+        'individual:parent',
+        'individual:partner',
+        'individual:child',
+        'family:founders',
+        'family:parents',
       ],
-      rootNodeIds: ['individual:"father"', 'individual:"mother"'],
+      rootNodeIds: ['individual:grandfather', 'individual:grandmother', 'individual:partner'],
       minLineageDepth: 0,
-      maxLineageDepth: 1,
+      maxLineageDepth: 2,
     },
   ],
 } satisfies KinshipGraphData;
 
-const reducedGraph = {
-  schemaVersion: 1,
-  nodes: [
-    {
-      id: 'individual:"father"',
-      kind: 'individual',
-      individualId: 'father',
-      resolution: 'resolved',
-      gender: 'male',
-      lineageDepth: 0,
-    },
-    {
-      id: 'individual:"child"',
-      kind: 'individual',
-      individualId: 'child',
-      resolution: 'resolved',
-      gender: 'unknown',
-      lineageDepth: 1,
-    },
-    {
-      id: 'family:["father","child"]',
-      kind: 'family',
-      pairIds: [],
-      origin: 'parentage',
-      missingParentRoles: ['mother'],
-      lineageDepth: 0,
-    },
-  ],
-  edges: [
-    {
-      id: 'edge:father-only',
-      kind: 'partner',
-      sourceNodeId: 'individual:"father"',
-      targetNodeId: 'family:["father","child"]',
-      role: 'male',
-    },
-    {
-      id: 'edge:only-child',
-      kind: 'child',
-      sourceNodeId: 'family:["father","child"]',
-      targetNodeId: 'individual:"child"',
-    },
-  ],
-  components: [
-    {
-      id: 'component:single-parent',
-      nodeIds: ['individual:"father"', 'individual:"child"', 'family:["father","child"]'],
-      rootNodeIds: ['individual:"father"'],
-      minLineageDepth: 0,
-      maxLineageDepth: 1,
-    },
-  ],
-} satisfies KinshipGraphData;
+const individuals: readonly KinshipGraphIndividual[] = [
+  { id: 'grandfather', name: 'Alden', description: 'First generation' },
+  { id: 'grandmother', name: 'Elara', description: 'First generation' },
+  { id: 'parent', name: 'Rowan', description: 'Second generation' },
+  { id: 'partner', name: 'Mara', description: 'Second generation' },
+  { id: 'child', name: 'Kai', description: 'Third generation' },
+];
 
-const placeholderGraph = {
+const fullInput = {
+  graph,
+  individuals,
+} satisfies KinshipGraphRenderInput;
+
+const focusedInput = {
+  graph,
+  individuals,
+  focusId: 'parent',
+  depth: 1,
+  includePartners: true,
+  includeSiblings: true,
+} satisfies KinshipGraphRenderInput;
+
+const duplicateOccurrenceIndividuals = (
+  [
+    ['shared', 'male'],
+    ['partner-one', 'female'],
+    ['partner-two', 'female'],
+    ['partner-three', 'female'],
+  ] as const
+).map(([individualId, gender]) => ({
+  id: `individual:${individualId}`,
+  kind: 'individual' as const,
+  individualId,
+  resolution: 'resolved' as const,
+  gender,
+  lineageDepth: 0,
+}));
+const duplicateOccurrenceFamilies = ['one', 'two', 'three'].map((suffix) => ({
+  id: `family:${suffix}`,
+  kind: 'family' as const,
+  pairIds: [`pair:${suffix}`],
+  origin: 'pair' as const,
+  missingParentRoles: [],
+  lineageDepth: 0,
+}));
+const duplicateOccurrenceGraph = {
   schemaVersion: 1,
-  nodes: [
+  nodes: [...duplicateOccurrenceIndividuals, ...duplicateOccurrenceFamilies],
+  edges: duplicateOccurrenceFamilies.flatMap((family, index) => [
     {
-      id: 'individual:"unknown"',
-      kind: 'individual',
-      individualId: 'unknown',
-      resolution: 'unresolved',
-      gender: 'unknown',
-      lineageDepth: 0,
+      id: `partner:shared:${family.id}`,
+      kind: 'partner' as const,
+      sourceNodeId: duplicateOccurrenceIndividuals[0]!.id,
+      targetNodeId: family.id,
+      role: 'male' as const,
     },
-  ],
-  edges: [],
+    {
+      id: `partner:${index + 1}:${family.id}`,
+      kind: 'partner' as const,
+      sourceNodeId: duplicateOccurrenceIndividuals[index + 1]!.id,
+      targetNodeId: family.id,
+      role: 'female' as const,
+    },
+  ]),
   components: [
     {
-      id: 'component:unknown',
-      nodeIds: ['individual:"unknown"'],
-      rootNodeIds: ['individual:"unknown"'],
+      id: 'component:duplicate-occurrence',
+      nodeIds: [...duplicateOccurrenceIndividuals, ...duplicateOccurrenceFamilies].map(({ id }) => id),
+      rootNodeIds: duplicateOccurrenceIndividuals.map(({ id }) => id),
       minLineageDepth: 0,
       maxLineageDepth: 0,
     },
   ],
 } satisfies KinshipGraphData;
 
-const fullInput = {
-  graph: fullGraph,
-  individuals: [
-    {
-      id: 'father',
-      name: '<script>x</script>',
-      description: 'Founder',
-    },
-    {
-      id: 'mother',
-      name: 'Mina',
-      description: 'Founder',
-    },
-    {
-      id: 'child',
-      name: 'Coco',
-      description: 'Offspring',
-      image: 'data:image/png;base64,invalid',
-    },
-    {
-      id: 'child-b',
-      name: 'Bibi',
-      description: 'Offspring',
-    },
-    {
-      id: 'child-c',
-      name: 'Charlie',
-      description: 'Offspring',
-    },
-  ],
-  focusId: 'father',
-} satisfies KinshipGraphRenderInput<KinshipGraphIndividual>;
-
-const reducedInput = {
-  graph: reducedGraph,
-  individuals: [
-    {
-      id: 'father',
-      name: '<script>x</script>',
-      description: 'Founder',
-    },
-    {
-      id: 'child',
-      name: 'Coco',
-      description: 'Offspring',
-    },
-  ],
-  focusId: 'father',
-} satisfies KinshipGraphRenderInput<KinshipGraphIndividual>;
-
-const navigationInput = {
-  graph: reducedGraph,
-  individuals: [
-    {
-      id: 'father',
-      name: 'Root',
-      description: 'This description must be suppressed',
-      image:
-        'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 fill=%22%23d65b35%22/%3E%3C/svg%3E',
-    },
-    {
-      id: 'child',
-      name: 'Child',
-    },
-  ],
-} satisfies KinshipGraphRenderInput<KinshipGraphIndividual>;
-
-const callbackEvents = {
-  renderedNodeIds: [] as string[],
-  renderedFamilyIds: [] as string[],
-  renderedEdgeIds: [] as string[],
-  activations: [] as Array<{
-    readonly type: string;
-    readonly key: string;
-    readonly individualId: string;
-  }>,
-  focuses: [] as Array<{
-    readonly type: string;
-    readonly individualId: string;
-  }>,
+const callbacks = {
+  nodes: [] as string[],
+  families: [] as string[],
+  edges: [] as string[],
+  activations: [] as string[],
+  focuses: [] as string[],
 };
 
 const defaultImage =
-  'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 fill=%22%2317849a%22/%3E%3C/svg%3E';
+  'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Ccircle cx=%2216%22 cy=%2212%22 r=%227%22 fill=%22%237b9d92%22/%3E%3Cpath d=%22M5 31c1-9 5-13 11-13s10 4 11 13%22 fill=%22%237b9d92%22/%3E%3C/svg%3E';
+
 const primaryElement = document.querySelector<HTMLElement>('#primary');
 const secondaryElement = document.querySelector<HTMLElement>('#secondary');
-const navigationElement = document.querySelector<HTMLElement>('#navigation');
 
-if (!primaryElement || !secondaryElement || !navigationElement) {
+if (!primaryElement || !secondaryElement) {
   throw new Error('The browser smoke containers are missing.');
 }
 
-window.__kinshipInjected = false;
+const invalidOptionErrors = [
+  ['zoom', { zoom: 'true' }],
+  ['initialFit', { initialFit: 1 }],
+  ['defaultImage', { defaultImage: ' ' }],
+  ['getLabel', { getLabel: 'invalid' }],
+  ['getDescription', { getDescription: 'invalid' }],
+  ['getImage', { getImage: 'invalid' }],
+  ['getAriaLabel', { getAriaLabel: 'invalid' }],
+  ['renderNode', { renderNode: true }],
+  ['renderFamily', { renderFamily: true }],
+  ['renderEdge', { renderEdge: true }],
+  ['onNodeActivate', { onNodeActivate: true }],
+  ['onNodeFocus', { onNodeFocus: true }],
+].map(([option, invalidOptions]) => {
+  try {
+    new KinshipGraph(primaryElement, invalidOptions as never);
+    return { option, code: 'NO_ERROR' };
+  } catch (error) {
+    return {
+      option,
+      code: error instanceof KinshipGraphError ? error.code : 'NATIVE_ERROR',
+    };
+  }
+});
 
 const primary = new KinshipGraph(primaryElement, {
-  ariaLabel: 'Browser smoke pedigree',
+  height: 560,
+  initialFit: false,
   defaultImage,
+  ariaLabel: 'Browser smoke pedigree',
+  getDescription: (individual, node) => (node.individualId === 'parent' ? '   ' : individual?.description),
   renderNode: ({ element, layoutNode }) => {
-    element.setAttribute('data-custom-node', layoutNode.node.individualId);
-    callbackEvents.renderedNodeIds.push(layoutNode.node.individualId);
+    element.dataset.customNode = layoutNode.node.individualId;
+    callbacks.nodes.push(layoutNode.node.individualId);
   },
   renderFamily: ({ element, layoutFamily }) => {
-    element.setAttribute('data-custom-family', layoutFamily.node.id);
-    callbackEvents.renderedFamilyIds.push(layoutFamily.node.id);
+    element.dataset.customFamily = layoutFamily.node.id;
+    callbacks.families.push(layoutFamily.node.id);
   },
   renderEdge: ({ element, layoutEdge }) => {
-    element.setAttribute('data-custom-edge', layoutEdge.edge.id);
-    callbackEvents.renderedEdgeIds.push(layoutEdge.edge.id);
+    element.dataset.customEdge = layoutEdge.edge.id;
+    callbacks.edges.push(layoutEdge.edge.id);
   },
-  onNodeActivate: ({ event, layoutNode }) => {
-    callbackEvents.activations.push({
-      type: event.type,
-      key: event instanceof KeyboardEvent ? event.key : '',
-      individualId: layoutNode.node.individualId,
-    });
+  onNodeActivate: ({ layoutNode }) => {
+    callbacks.activations.push(layoutNode.node.individualId);
   },
-  onNodeFocus: ({ event, layoutNode }) => {
-    callbackEvents.focuses.push({
-      type: event.type,
-      individualId: layoutNode.node.individualId,
-    });
+  onNodeFocus: ({ layoutNode }) => {
+    callbacks.focuses.push(layoutNode.node.individualId);
   },
 });
+
 const secondary = new KinshipGraph(secondaryElement, {
-  ariaLabel: 'Placeholder pedigree',
+  height: 320,
   zoom: false,
-});
-const navigation = new KinshipGraph(navigationElement, {
-  ariaLabel: 'Navigation pedigree',
-  defaultImage,
-  getAriaLabel: () => '',
-  getDescription: () => null,
-  getImage: () => null,
+  ariaLabel: 'Secondary pedigree',
 });
 
 primary.render(fullInput);
 secondary.render({
-  graph: placeholderGraph,
-  individuals: [{ id: 'unknown', name: 'Unknown' }],
+  graph: duplicateOccurrenceGraph,
+  individuals: duplicateOccurrenceIndividuals.map(({ individualId }) => ({
+    id: individualId,
+    name: individualId,
+  })),
 });
-navigation.render(navigationInput);
 
 declare global {
   interface Window {
-    __kinshipInjected: boolean;
     kinshipGraphHarness: {
       readonly primary: KinshipGraph;
       readonly secondary: KinshipGraph;
-      readonly navigation: KinshipGraph;
       readonly fullInput: KinshipGraphRenderInput;
-      readonly reducedInput: KinshipGraphRenderInput;
-      readonly navigationInput: KinshipGraphRenderInput;
-      readonly callbackEvents: typeof callbackEvents;
+      readonly focusedInput: KinshipGraphRenderInput;
+      readonly callbacks: typeof callbacks;
       readonly defaultImage: string;
+      readonly invalidOptionErrors: typeof invalidOptionErrors;
     };
   }
 }
@@ -348,11 +303,11 @@ declare global {
 window.kinshipGraphHarness = {
   primary,
   secondary,
-  navigation,
   fullInput,
-  reducedInput,
-  navigationInput,
-  callbackEvents,
+  focusedInput,
+  callbacks,
   defaultImage,
+  invalidOptionErrors,
 };
+
 document.documentElement.dataset.browserSmokeReady = 'true';
