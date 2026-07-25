@@ -1,4 +1,5 @@
 export type IndividualId = string;
+export type PairId = string;
 export type GraphNodeId = string;
 export type GraphEdgeId = string;
 export type ComponentId = string;
@@ -20,7 +21,7 @@ export interface KinshipGraphIndividualNode {
 export interface KinshipGraphFamilyNode {
   readonly id: GraphNodeId;
   readonly kind: 'family';
-  readonly pairIds: readonly string[];
+  readonly pairIds: readonly PairId[];
   readonly origin: KinshipFamilyOrigin;
   readonly missingParentRoles: readonly KinshipParentRole[];
   readonly lineageDepth: number;

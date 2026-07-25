@@ -6,6 +6,17 @@ versions.
 
 ## [Unreleased]
 
+### Added
+
+- Public `PairId` type exports aligned with the `kinship` schema.
+- A release-time type and runtime contract gate against the compatible
+  `@naviary-sanctuary/kinship` `0.2.x` package.
+
+### Changed
+
+- Installation guidance now separates normal frontend rendering from optional
+  same-runtime topology generation and documents successful build warnings.
+
 ## [0.1.0] - 2026-07-25
 
 ### Added

@@ -26,8 +26,16 @@ layout for server-side work.
 
 ## Install
 
+> [!IMPORTANT]
+> `kinship-graph` `0.1.0` and the compatible `kinship` `0.2.0` API are not yet
+> published to npm. The commands below apply after both releases. npm currently
+> resolves `kinship` to the incompatible legacy `0.1.1` API.
+
+Applications that receive schema version `1` JSON from a backend need only the
+renderer and its D3 peer:
+
 ```bash
-npm install @naviary-sanctuary/kinship @naviary-sanctuary/kinship-graph d3
+npm install @naviary-sanctuary/kinship-graph d3
 ```
 
 `d3` is a peer dependency and must be installed by the application.
@@ -35,7 +43,19 @@ The package is ESM-only, uses `import` exports, and supports Node.js 20.19 or
 newer. Browser rendering requires a DOM; server code should use the `/layout`
 entrypoint.
 
-## Quick start
+Install `kinship` separately only when the same runtime also builds topology:
+
+```bash
+npm install @naviary-sanctuary/kinship@^0.2.0
+```
+
+`kinship` is not a runtime or peer dependency of `kinship-graph`. A normal
+frontend receives `result.graph` from its backend rather than bundling the
+topology engine.
+
+## End-to-end quick start
+
+This same-runtime example shows the complete topology-to-renderer handoff:
 
 ```ts
 import { Kinship } from '@naviary-sanctuary/kinship';
@@ -62,7 +82,8 @@ const result = new Kinship({
 }).build();
 
 if (!result.ok) {
-  throw new Error(result.issues.map(({ message }) => message).join('\n'));
+  // Map the structured issues to the application's validation contract.
+  throw new Error('Pedigree input is invalid.');
 }
 
 const graph = new KinshipGraph('#pedigree', {
@@ -82,6 +103,10 @@ graph.render({
   ],
 });
 ```
+
+Successful builds may still include warnings. Preserve `result.issues` in the
+API response or application state and handle them separately; `kinship-graph`
+accepts only `result.graph` and neither displays nor discards build issues.
 
 The presentation records are joined by `individualId`. They may contain any
 additional application fields.

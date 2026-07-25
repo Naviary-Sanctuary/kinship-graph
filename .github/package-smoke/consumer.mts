@@ -5,6 +5,7 @@ import {
   type KinshipGraphLayout,
   type KinshipGraphOptions,
   type KinshipGraphRenderInput,
+  type PairId,
 } from '@naviary-sanctuary/kinship-graph';
 
 interface ConsumerIndividual extends KinshipGraphIndividual {
@@ -51,4 +52,5 @@ export const options: KinshipGraphOptions<ConsumerIndividual> = {
   getLabel: (individual, node) => individual?.name ?? node.individualId,
 };
 
+export const pairId: PairId = 'pair:bird';
 export const layout: KinshipGraphLayout = KinshipGraph.layout(input, options);

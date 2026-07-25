@@ -14,6 +14,7 @@ export type {
   GraphEdgeId,
   GraphNodeId,
   IndividualId,
+  PairId,
   KinshipFamilyOrigin,
   KinshipGraphChildEdge,
   KinshipGraphComponent,

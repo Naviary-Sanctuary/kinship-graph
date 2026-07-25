@@ -65,19 +65,20 @@ jobs:
           npm pack --json --pack-destination /tmp/kinship-graph-release-package > /tmp/kinship-graph-release-package/pack.json
           node .github/package-smoke/assert-package.mjs /tmp/kinship-graph-release-package/pack.json
 
-      - name: Install exact release artifact and D3 peer
+      - name: Install exact release artifact, compatible kinship, and D3 peer
         run: |
           mkdir -p /tmp/kinship-graph-release-consumer
           cp .github/package-smoke/package.json /tmp/kinship-graph-release-consumer/package.json
-          npm install --ignore-scripts --strict-peer-deps --prefix /tmp/kinship-graph-release-consumer d3@7.9.0 /tmp/kinship-graph-release-package/*.tgz
+          npm install --ignore-scripts --strict-peer-deps --prefix /tmp/kinship-graph-release-consumer @naviary-sanctuary/kinship@^0.2.0 d3@7.9.0 /tmp/kinship-graph-release-package/*.tgz
           cp .github/package-smoke/consumer.mts /tmp/kinship-graph-release-consumer/consumer.mts
           cp .github/package-smoke/headless.mts /tmp/kinship-graph-release-consumer/headless.mts
+          cp .github/package-smoke/kinship-contract.mts /tmp/kinship-graph-release-consumer/kinship-contract.mts
           cp .github/package-smoke/runtime.mjs /tmp/kinship-graph-release-consumer/runtime.mjs
           cp -R .github/package-smoke/browser /tmp/kinship-graph-release-consumer/browser
           cp -R /tmp/kinship-graph-release-consumer/node_modules/@naviary-sanctuary/kinship-graph /tmp/kinship-graph-release-consumer/package-copy
 
-      - name: Verify one compatible D3 peer
-        run: npm ls --prefix /tmp/kinship-graph-release-consumer d3
+      - name: Verify compatible kinship and one D3 peer
+        run: npm ls --prefix /tmp/kinship-graph-release-consumer @naviary-sanctuary/kinship d3
 
       - name: Typecheck exact release artifact with NodeNext resolution
         working-directory: /tmp/kinship-graph-release-consumer
@@ -117,6 +118,20 @@ jobs:
           --module NodeNext
           --moduleResolution NodeNext
           headless.mts
+
+      - name: Verify exact kinship type and runtime contract
+        working-directory: /tmp/kinship-graph-release-consumer
+        run: |
+          ${{ github.workspace }}/node_modules/.bin/tsc \
+            --strict \
+            --skipLibCheck false \
+            --target ES2023 \
+            --lib ES2023 \
+            --module NodeNext \
+            --moduleResolution NodeNext \
+            --outDir .kinship-contract-dist \
+            kinship-contract.mts
+          node .kinship-contract-dist/kinship-contract.mjs
 
       - name: Consume exact release artifact in Node.js
         working-directory: /tmp/kinship-graph-release-consumer
