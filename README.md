@@ -1,5 +1,7 @@
 # kinship-graph
 
+![example](./example.png)
+
 Framework-independent D3 renderer for the graph produced by
 [`@naviary-sanctuary/kinship`](https://github.com/Naviary-Sanctuary/kinship).
 
