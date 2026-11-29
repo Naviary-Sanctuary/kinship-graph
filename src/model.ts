@@ -72,9 +72,17 @@ export interface KinshipGraphIndividual {
   readonly image?: string | null;
 }
 
+/** Presentation-only origins for resolved individuals without biological parents. */
+export interface KinshipGraphFounderGroup {
+  readonly id: string;
+  readonly label: string;
+  readonly individualIds: readonly IndividualId[];
+}
+
 export interface KinshipGraphRenderInput<TIndividual extends KinshipGraphIndividual = KinshipGraphIndividual> {
   readonly graph: KinshipGraphData;
   readonly individuals?: readonly TIndividual[];
+  readonly founderGroups?: readonly KinshipGraphFounderGroup[];
   /**
    * Stable domain ID (`individualId`), never the opaque graph node ID.
    */
@@ -153,6 +161,27 @@ export interface KinshipGraphLayoutComponent {
   readonly height: number;
 }
 
+export interface KinshipGraphLayoutFounderGroup {
+  readonly id: string;
+  readonly label: string;
+  readonly individualOccurrenceIds: readonly string[];
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly connectors: readonly {
+    readonly targetOccurrenceId: string;
+    readonly points: readonly KinshipGraphPoint[];
+    readonly path: string;
+  }[];
+}
+
+export interface KinshipGraphLayoutGenerationRow {
+  /** Absolute biological generation, starting at one for founders. */
+  readonly generation: number;
+  readonly y: number;
+}
+
 export interface KinshipGraphLayout {
   readonly width: number;
   readonly height: number;
@@ -160,9 +189,12 @@ export interface KinshipGraphLayout {
   readonly families: readonly KinshipGraphLayoutFamily[];
   readonly edges: readonly KinshipGraphLayoutEdge[];
   readonly components: readonly KinshipGraphLayoutComponent[];
+  readonly founderGroups?: readonly KinshipGraphLayoutFounderGroup[];
+  readonly generationRows?: readonly KinshipGraphLayoutGenerationRow[];
 }
 
 export interface KinshipGraphLayoutOptions {
+  readonly layoutMode?: 'pedigree' | 'generations';
   readonly nodeWidth?: number;
   readonly nodeHeight?: number;
   readonly horizontalGap?: number;

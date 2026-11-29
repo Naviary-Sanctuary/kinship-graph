@@ -38,6 +38,7 @@ const graph = {
 
 export const input: KinshipGraphRenderInput<ConsumerIndividual> = {
   graph,
+  founderGroups: [{ id: 'aa', label: 'aa', individualIds: ['bird'] }],
   individuals: [
     {
       id: 'bird',
@@ -49,8 +50,13 @@ export const input: KinshipGraphRenderInput<ConsumerIndividual> = {
 };
 
 export const options: KinshipGraphOptions<ConsumerIndividual> = {
+  layoutMode: 'generations',
+  scroll: true,
+  minZoom: 0.0001,
+  getGenerationLabel: (generation) => `${generation}세대`,
   getLabel: (individual, node) => individual?.name ?? node.individualId,
 };
 
 export const pairId: PairId = 'pair:bird';
+export const fitOptions = { minScale: 0.8 } satisfies NonNullable<Parameters<KinshipGraph['fit']>[0]>;
 export const layout: KinshipGraphLayout = KinshipGraph.layout(input, options);

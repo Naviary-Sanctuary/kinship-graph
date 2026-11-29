@@ -6,12 +6,14 @@ import type {
   KinshipGraphData,
   KinshipGraphEdge,
   KinshipGraphFamilyNode,
+  KinshipGraphFounderGroup,
   KinshipGraphIndividual,
   KinshipGraphIndividualNode,
   KinshipGraphLayout,
   KinshipGraphLayoutComponent,
   KinshipGraphLayoutEdge,
   KinshipGraphLayoutFamily,
+  KinshipGraphLayoutFounderGroup,
   KinshipGraphLayoutIndividual,
   KinshipGraphLayoutOptions,
   KinshipGraphRelation,
@@ -19,6 +21,7 @@ import type {
 } from './model.js';
 
 interface KinshipGraphLayoutSettings {
+  readonly layoutMode: 'pedigree' | 'generations';
   readonly nodeWidth: number;
   readonly nodeHeight: number;
   readonly horizontalGap: number;
@@ -148,6 +151,10 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
       throw new KinshipGraphError('INVALID_OPTIONS', 'options must be an object when supplied.');
     }
     const nodeWidth = options.nodeWidth ?? 112;
+    const layoutMode = options.layoutMode ?? 'pedigree';
+    if (layoutMode !== 'pedigree' && layoutMode !== 'generations') {
+      throw new KinshipGraphError('INVALID_OPTIONS', 'layoutMode must be pedigree or generations.');
+    }
     const nodeHeight = options.nodeHeight ?? 144;
     const horizontalGap = options.horizontalGap ?? 52;
     const generationGap = options.generationGap ?? 60;
@@ -191,6 +198,7 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
     });
 
     this.#settings = {
+      layoutMode,
       nodeWidth,
       nodeHeight,
       horizontalGap: Math.max(horizontalGap, 12),
@@ -236,6 +244,14 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
           kind: 'edges',
         },
       );
+    }
+
+    const founderGroups = this.#validateFounderGroups(validated, input.founderGroups);
+    if (this.#settings.layoutMode === 'generations') {
+      return this.#layoutGenerations(validated, projection, selectedEdges, founderGroups);
+    }
+    if (founderGroups.length > 0) {
+      throw new KinshipGraphError('INVALID_OPTIONS', 'founderGroups require the generations layout mode.');
     }
 
     const selectedEdgesByComponentId = selectedEdges.reduce<Map<ComponentId, KinshipGraphEdge[]>>((result, edge) => {
@@ -433,6 +449,804 @@ export class KinshipGraphLayoutEngine<TIndividual extends KinshipGraphIndividual
       families,
       edges,
       components,
+    };
+  }
+
+  #validateFounderGroups(
+    validated: KinshipGraphValidatedData,
+    suppliedGroups: readonly KinshipGraphFounderGroup[] | undefined,
+  ): readonly KinshipGraphFounderGroup[] {
+    if (suppliedGroups === undefined) return [];
+    if (!Array.isArray(suppliedGroups)) {
+      throw new KinshipGraphError('INVALID_INDIVIDUAL_DATA', 'founderGroups must be an array when supplied.');
+    }
+    const groupIds = new Set<string>();
+    const groupedIndividualIds = new Set<string>();
+    return Array.from(suppliedGroups)
+      .map((group, index) => {
+        const candidate = group as Partial<KinshipGraphFounderGroup> | null;
+        if (
+          typeof candidate !== 'object' ||
+          candidate === null ||
+          typeof candidate.id !== 'string' ||
+          candidate.id.length === 0 ||
+          candidate.id.trim() !== candidate.id ||
+          typeof candidate.label !== 'string' ||
+          candidate.label.trim().length === 0 ||
+          !Array.isArray(candidate.individualIds)
+        ) {
+          throw new KinshipGraphError(
+            'INVALID_INDIVIDUAL_DATA',
+            'Every founder group must have an ID, label and individualIds array.',
+            { index },
+          );
+        }
+        if (groupIds.has(candidate.id)) {
+          throw new KinshipGraphError('INVALID_INDIVIDUAL_DATA', 'Founder group IDs must be unique.', {
+            groupId: candidate.id,
+          });
+        }
+        groupIds.add(candidate.id);
+        const individualIds = Array.from(candidate.individualIds).map((individualId: unknown) => {
+          const node =
+            typeof individualId === 'string' ? validated.individualByIndividualId.get(individualId) : undefined;
+          if (
+            typeof individualId !== 'string' ||
+            node === undefined ||
+            node.resolution !== 'resolved' ||
+            validated.parentFamiliesByChildId.has(node.id)
+          ) {
+            throw new KinshipGraphError(
+              'INVALID_INDIVIDUAL_DATA',
+              'Founder groups may contain only resolved individuals without biological parents.',
+              { groupId: candidate.id as string },
+            );
+          }
+          if (groupedIndividualIds.has(individualId)) {
+            throw new KinshipGraphError(
+              'INVALID_INDIVIDUAL_DATA',
+              'An individual may belong to only one founder group.',
+              { individualId },
+            );
+          }
+          groupedIndividualIds.add(individualId);
+          return individualId;
+        });
+        return {
+          id: candidate.id,
+          label: candidate.label,
+          individualIds: individualIds.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
+        };
+      })
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  }
+
+  #layoutGenerations(
+    validated: KinshipGraphValidatedData,
+    projection: KinshipGraphProjection,
+    selectedEdges: readonly KinshipGraphEdge[],
+    suppliedGroups: readonly KinshipGraphFounderGroup[],
+    sharedBands?: {
+      readonly lanesByRank: Map<number, number>;
+      readonly ranks: Set<number>;
+      readonly aligned: boolean;
+    },
+  ): KinshipGraphLayout {
+    const { nodeWidth, nodeHeight, horizontalGap, generationGap, padding, maxVisibleNodes, maxVisibleEdges } =
+      this.#settings;
+    const selectedIndividuals = validated.nodes
+      .filter(
+        (node): node is KinshipGraphIndividualNode =>
+          node.kind === 'individual' && projection.selectedNodeIds.has(node.id),
+      )
+      .sort(
+        (left, right) =>
+          left.lineageDepth - right.lineageDepth || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+      );
+    const visibleIndividualIds = new Set(selectedIndividuals.map(({ individualId }) => individualId));
+    const visibleGroups = suppliedGroups
+      .map((group) => ({ ...group, individualIds: group.individualIds.filter((id) => visibleIndividualIds.has(id)) }))
+      .filter((group) => group.individualIds.length > 0);
+    const families = Array.from(validated.familyById.values())
+      .filter(({ node }) => projection.selectedNodeIds.has(node.id))
+      .sort((left, right) => (left.node.id < right.node.id ? -1 : left.node.id > right.node.id ? 1 : 0));
+    const nodeCount = selectedIndividuals.length + families.length + visibleGroups.length;
+    const edgeCount = selectedEdges.length + visibleGroups.reduce((sum, group) => sum + group.individualIds.length, 0);
+    if (nodeCount > maxVisibleNodes || edgeCount > maxVisibleEdges) {
+      const nodesExceeded = nodeCount > maxVisibleNodes;
+      throw new KinshipGraphError(
+        'VIEW_LIMIT_EXCEEDED',
+        'The generation view and its origin annotations exceed the configured budget.',
+        {
+          actual: nodesExceeded ? nodeCount : edgeCount,
+          limit: nodesExceeded ? maxVisibleNodes : maxVisibleEdges,
+          kind: nodesExceeded ? 'nodes' : 'edges',
+        },
+      );
+    }
+    if (selectedIndividuals.length === 0) {
+      const width = padding * 2 + 80;
+      const height = padding * 2;
+      if (![width, height].every(Number.isFinite)) {
+        throw new KinshipGraphError(
+          'INVALID_OPTIONS',
+          'The configured geometry produces non-finite generation bounds.',
+        );
+      }
+      return {
+        width,
+        height,
+        individuals: [],
+        families: [],
+        edges: [],
+        components: [],
+        founderGroups: [],
+        generationRows: [],
+      };
+    }
+
+    if (visibleGroups.length > 0) {
+      // Origins annotate the complete view; they must never pull unrelated families into one horizontal block.
+      const layout = this.#layoutGenerations(validated, projection, selectedEdges, []);
+      const individualById = new Map(
+        layout.individuals.map((individual) => [individual.node.individualId, individual] as const),
+      );
+      const headers = visibleGroups
+        .map((group) => {
+          const members = group.individualIds.map((id) => individualById.get(id)!);
+          return {
+            group,
+            members,
+            desiredX: members.reduce((sum, member) => sum + member.x, 0) / members.length,
+            x: 0,
+          };
+        })
+        .sort(
+          (left, right) =>
+            left.desiredX - right.desiredX ||
+            (left.group.id < right.group.id ? -1 : left.group.id > right.group.id ? 1 : 0),
+        );
+      const groupWidth = 640;
+      const groupHeight = 144;
+      let headerRight = padding + 80 - 24;
+      headers.forEach((header) => {
+        header.x = Math.max(header.desiredX, headerRight + 24 + groupWidth / 2);
+        headerRight = header.x + groupWidth / 2;
+      });
+      const headerShift = Math.min(
+        headers.reduce((sum, header) => sum + header.x - header.desiredX, 0) / headers.length,
+        headers[0]!.x - groupWidth / 2 - padding - 80,
+      );
+      headers.forEach((header) => {
+        header.x -= headerShift;
+      });
+      const laneByGroupId = new Map<string, number>();
+      const laneEnds: number[] = [];
+      headers
+        .map((header) => ({
+          header,
+          minimum: header.members.reduce((minimum, member) => Math.min(minimum, member.x), header.x),
+          maximum: header.members.reduce((maximum, member) => Math.max(maximum, member.x), header.x),
+        }))
+        .sort(
+          (left, right) =>
+            left.minimum - right.minimum ||
+            left.maximum - right.maximum ||
+            (left.header.group.id < right.header.group.id ? -1 : 1),
+        )
+        .forEach(({ header, minimum, maximum }) => {
+          const available = laneEnds.findIndex((end) => end + 12 < minimum);
+          const lane = available === -1 ? laneEnds.length : available;
+          laneEnds[lane] = maximum;
+          laneByGroupId.set(header.group.id, lane);
+        });
+      const originSpace = groupHeight + 48 + laneEnds.length * 20;
+      const headerById = new Map(headers.map((header) => [header.group.id, header] as const));
+      const founderGroups: KinshipGraphLayoutFounderGroup[] = visibleGroups.map((group) => {
+        const { x, members } = headerById.get(group.id)!;
+        const y = padding + groupHeight / 2;
+        const branchY = padding + groupHeight + 24 + laneByGroupId.get(group.id)! * 20;
+        return {
+          id: group.id,
+          label: group.label,
+          x,
+          y,
+          width: groupWidth,
+          height: groupHeight,
+          individualOccurrenceIds: members.map(({ occurrenceId }) => occurrenceId),
+          connectors: members.map((member) => {
+            const points = [
+              { x, y: y + groupHeight / 2 },
+              { x, y: branchY },
+              { x: member.x, y: branchY },
+              { x: member.x, y: member.y + originSpace - nodeHeight / 2 },
+            ].filter(
+              (point, index, raw) => index === 0 || point.x !== raw[index - 1]?.x || point.y !== raw[index - 1]?.y,
+            );
+            return {
+              targetOccurrenceId: member.occurrenceId,
+              points,
+              path: points.reduce(
+                (path, point, index) =>
+                  index === 0
+                    ? `M ${point.x} ${point.y}`
+                    : `${path} ${points[index - 1]?.x === point.x ? 'V' : 'H'} ${points[index - 1]?.x === point.x ? point.y : point.x}`,
+                '',
+              ),
+            };
+          }),
+        };
+      });
+      const width = Math.max(
+        layout.width,
+        headers.reduce((maximum, header) => Math.max(maximum, header.x + groupWidth / 2 + padding), 0),
+      );
+      const height = layout.height + originSpace;
+      if (
+        ![width, height].every(Number.isFinite) ||
+        founderGroups.some((group) =>
+          group.connectors.some(({ points }) => points.some(({ x, y }) => ![x, y].every(Number.isFinite))),
+        )
+      ) {
+        throw new KinshipGraphError(
+          'INVALID_OPTIONS',
+          'The configured geometry produces non-finite origin annotations.',
+        );
+      }
+      return {
+        ...layout,
+        width,
+        height,
+        individuals: layout.individuals.map((individual) => ({ ...individual, y: individual.y + originSpace })),
+        families: layout.families.map((family) => ({ ...family, y: family.y + originSpace })),
+        edges: layout.edges.map((edge) => {
+          const points = edge.points.map((point) => ({ ...point, y: point.y + originSpace }));
+          return {
+            ...edge,
+            points,
+            path: points.reduce(
+              (path, point, index) =>
+                index === 0
+                  ? `M ${point.x} ${point.y}`
+                  : `${path} ${points[index - 1]?.x === point.x ? 'V' : 'H'} ${points[index - 1]?.x === point.x ? point.y : point.x}`,
+              '',
+            ),
+          };
+        }),
+        components: layout.components.map((component) => ({ ...component, y: component.y + originSpace })),
+        generationRows: (layout.generationRows ?? []).map((row) => ({ ...row, y: row.y + originSpace })),
+        founderGroups,
+      };
+    }
+
+    const visibleComponents = validated.components
+      .filter((component) =>
+        selectedIndividuals.some((node) => validated.componentByNodeId.get(node.id)?.id === component.id),
+      )
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+    if (visibleComponents.length > 1) {
+      // Measure each family first so independent blocks can share generation rows without sharing horizontal space.
+      const bands = {
+        lanesByRank: new Map<number, number>(),
+        ranks: new Set<number>(),
+        aligned: false,
+      };
+      const views = visibleComponents.map((component) => {
+        const selectedNodeIds = new Set(component.nodeIds.filter((id) => projection.selectedNodeIds.has(id)));
+        const componentProjection = { ...projection, selectedNodeIds };
+        const edges = selectedEdges.filter((edge) => selectedNodeIds.has(edge.sourceNodeId));
+        this.#layoutGenerations(validated, componentProjection, edges, suppliedGroups, bands);
+        return { component, projection: componentProjection, edges };
+      });
+      let cursor = padding + 80;
+      const layouts = views.map((view) => {
+        const layout = this.#layoutGenerations(validated, view.projection, view.edges, suppliedGroups, {
+          ...bands,
+          aligned: true,
+        });
+        const component = layout.components[0]!;
+        const offset = cursor - component.x;
+        cursor += component.width + this.#settings.componentGap;
+        return {
+          ...layout,
+          individuals: layout.individuals.map((individual) => ({ ...individual, x: individual.x + offset })),
+          families: layout.families.map((family) => ({ ...family, x: family.x + offset })),
+          edges: layout.edges.map((edge) => {
+            const points = edge.points.map((point) => ({ ...point, x: point.x + offset }));
+            return {
+              ...edge,
+              points,
+              path: points.reduce(
+                (path, point, index) =>
+                  index === 0
+                    ? `M ${point.x} ${point.y}`
+                    : `${path} ${points[index - 1]?.x === point.x ? 'V' : 'H'} ${points[index - 1]?.x === point.x ? point.y : point.x}`,
+                '',
+              ),
+            };
+          }),
+          components: layout.components.map((component) => ({ ...component, x: component.x + offset })),
+        };
+      });
+      const individuals = layouts.flatMap((layout) => layout.individuals);
+      const layoutFamilies = layouts.flatMap((layout) => layout.families);
+      const width = cursor - this.#settings.componentGap + padding;
+      const height = layouts.reduce((maximum, layout) => Math.max(maximum, layout.height), 0);
+      if (![width, height].every(Number.isFinite))
+        throw new KinshipGraphError('INVALID_OPTIONS', 'The configured geometry produces non-finite family bounds.');
+      return {
+        width,
+        height,
+        individuals,
+        families: layoutFamilies,
+        edges: layouts.flatMap((layout) => layout.edges),
+        founderGroups: [],
+        components: layouts.flatMap((layout) => layout.components),
+        generationRows: Array.from(
+          new Map(
+            layouts.flatMap((layout) => (layout.generationRows ?? []).map((row) => [row.generation, row] as const)),
+          ).values(),
+        ).sort((left, right) => left.generation - right.generation),
+      };
+    }
+
+    const rowNodes = selectedIndividuals.reduce<Map<number, KinshipGraphIndividualNode[]>>((rows, node) => {
+      const row = rows.get(node.lineageDepth) ?? [];
+      row.push(node);
+      rows.set(node.lineageDepth, row);
+      return rows;
+    }, new Map());
+    const ranks = Array.from(rowNodes.keys()).sort((left, right) => left - right);
+    const leftBoundary = padding + 80;
+    const unitsByRank = new Map(
+      ranks.map((rank) => {
+        const row = rowNodes.get(rank) ?? [];
+        const indexById = new Map(row.map((node, index) => [node.id, index] as const));
+        const units = new KinshipGraphDisjointSet(row.length);
+        families.forEach((family) => {
+          const members = (rank === 0 ? family.partners : family.children).filter((id) => indexById.has(id));
+          const first = members[0];
+          if (first === undefined) return;
+          members.slice(1).forEach((id) => {
+            units.union(indexById.get(first)!, indexById.get(id)!);
+          });
+        });
+        const membersByUnit = row.reduce<Map<number, KinshipGraphIndividualNode[]>>((result, node, index) => {
+          const root = units.find(index);
+          const members = result.get(root) ?? [];
+          members.push(node);
+          result.set(root, members);
+          return result;
+        }, new Map());
+        const rowUnits = Array.from(membersByUnit.values()).map((members) => ({
+          id: members[0]!.id,
+          members,
+          step: nodeWidth + horizontalGap,
+          width: members.length * nodeWidth + (members.length - 1) * horizontalGap,
+        }));
+        rowUnits.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+        return [rank, rowUnits] as const;
+      }),
+    );
+    const founderUnits = unitsByRank.get(0) ?? [];
+    const founderUnitByNodeId = new Map(
+      founderUnits.flatMap((unit) => unit.members.map((node) => [node.id, unit] as const)),
+    );
+    const neighboringFounders = new Map(founderUnits.map((unit) => [unit.id, new Set<string>()] as const));
+    families.forEach((family) => {
+      if (family.partners.some((id) => validated.nodeById.get(id)?.lineageDepth !== 1)) return;
+      const ancestors = family.partners.map((id) => {
+        const parentFamilyId = validated.parentFamiliesByChildId.get(id)?.[0];
+        const parentFamily = parentFamilyId === undefined ? undefined : validated.familyById.get(parentFamilyId);
+        const parents = parentFamily?.partners.flatMap((parentId) => founderUnitByNodeId.get(parentId) ?? []) ?? [];
+        return parents.length > 0 && parents.every((unit) => unit.id === parents[0]!.id) ? parents[0] : undefined;
+      });
+      const first = ancestors[0];
+      const second = ancestors[1];
+      if (first === undefined || second === undefined || first.id === second.id) return;
+      neighboringFounders.get(first.id)!.add(second.id);
+      neighboringFounders.get(second.id)!.add(first.id);
+    });
+    const founderUnitById = new Map(founderUnits.map((unit) => [unit.id, unit] as const));
+    const orderedFounders: typeof founderUnits = [];
+    const visitedFounders = new Set<string>();
+    founderUnits.forEach((unit) => {
+      const pending = [unit.id];
+      while (pending.length > 0) {
+        const id = pending.pop()!;
+        if (visitedFounders.has(id)) continue;
+        visitedFounders.add(id);
+        orderedFounders.push(founderUnitById.get(id)!);
+        pending.push(
+          ...Array.from(neighboringFounders.get(id) ?? []).sort((left, right) =>
+            left < right ? 1 : left > right ? -1 : 0,
+          ),
+        );
+      }
+    });
+    unitsByRank.set(0, orderedFounders);
+    const xByNodeId = new Map<GraphNodeId, number>();
+    // Whole sibling rows need space first; upward passes then put each parent pair over its own children.
+    const passes = [
+      ...ranks.map((rank) => ({ rank, upward: false })),
+      ...Array.from({ length: 4 }, () => [
+        ...ranks
+          .slice()
+          .reverse()
+          .map((rank) => ({ rank, upward: true })),
+        ...ranks.map((rank) => ({ rank, upward: false })),
+      ]).flat(),
+    ];
+    passes.forEach(({ rank, upward }) => {
+      const units = unitsByRank.get(rank) ?? [];
+      const desiredByUnitId = new Map(
+        units.map((unit) => {
+          const localXById = new Map(
+            unit.members.map(
+              (member, index) => [member.id, (index - (unit.members.length - 1) / 2) * unit.step] as const,
+            ),
+          );
+          const connectedFamilies = new Set(
+            unit.members.flatMap(
+              (member) =>
+                (upward ? validated.childFamiliesByPartnerId : validated.parentFamiliesByChildId).get(member.id) ?? [],
+            ),
+          );
+          const anchors = Array.from(connectedFamilies).flatMap((id) => {
+            const family = validated.familyById.get(id)!;
+            const relatives = (upward ? family.children : family.partners).filter((relativeId) =>
+              xByNodeId.has(relativeId),
+            );
+            if (relatives.length === 0 || !projection.selectedNodeIds.has(id)) return [];
+            if (upward && family.partners.some((partnerId) => validated.nodeById.get(partnerId)?.lineageDepth !== rank))
+              return [];
+            const members = (upward ? family.partners : family.children).filter((memberId) => localXById.has(memberId));
+            return [
+              relatives.reduce((sum, relativeId) => sum + xByNodeId.get(relativeId)!, 0) / relatives.length -
+                members.reduce((sum, memberId) => sum + localXById.get(memberId)!, 0) / members.length,
+            ];
+          });
+          return [
+            unit.id,
+            anchors.length > 0
+              ? anchors.reduce((sum, x) => sum + x, 0) / anchors.length
+              : unit.members.reduce((sum, member) => sum + (xByNodeId.get(member.id) ?? 0), 0) / unit.members.length,
+          ] as const;
+        }),
+      );
+      if (!upward && rank > 0) {
+        units.sort(
+          (left, right) =>
+            (desiredByUnitId.get(left.id) ?? 0) - (desiredByUnitId.get(right.id) ?? 0) ||
+            (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+        );
+      }
+      const offsets: number[] = [];
+      units.forEach((unit, index) => {
+        const previous = units[index - 1];
+        const gap = horizontalGap * 1.5;
+        offsets.push(
+          previous === undefined ? unit.width / 2 : offsets[index - 1]! + previous.width / 2 + gap + unit.width / 2,
+        );
+      });
+      // Pool overlapping blocks symmetrically, instead of pushing every later family to the right.
+      const pools: { start: number; end: number; sum: number; count: number }[] = [];
+      units.forEach((unit, index) => {
+        pools.push({ start: index, end: index, sum: (desiredByUnitId.get(unit.id) ?? 0) - offsets[index]!, count: 1 });
+        while (pools.length > 1) {
+          const right = pools[pools.length - 1]!;
+          const left = pools[pools.length - 2]!;
+          if (left.sum / left.count <= right.sum / right.count) break;
+          pools.splice(-2, 2, {
+            start: left.start,
+            end: right.end,
+            sum: left.sum + right.sum,
+            count: left.count + right.count,
+          });
+        }
+      });
+      pools.forEach((pool) => {
+        units.slice(pool.start, pool.end + 1).forEach((unit, index) => {
+          const center = pool.sum / pool.count + offsets[pool.start + index]!;
+          unit.members.forEach((member, memberIndex) => {
+            xByNodeId.set(member.id, center + (memberIndex - (unit.members.length - 1) / 2) * unit.step);
+          });
+        });
+      });
+    });
+    const minimumX = Array.from(xByNodeId.values()).reduce(
+      (minimum, x) => Math.min(minimum, x - nodeWidth / 2),
+      Infinity,
+    );
+    const horizontalShift = leftBoundary - minimumX;
+    xByNodeId.forEach((x, id) => xByNodeId.set(id, x + horizontalShift));
+
+    const visiblePartnersByFamilyId = new Map(
+      families.map((family) => [family.node.id, family.partners.filter((id) => xByNodeId.has(id))] as const),
+    );
+    const visibleChildrenByFamilyId = new Map(
+      families.map((family) => [family.node.id, family.children.filter((id) => xByNodeId.has(id))] as const),
+    );
+    const familyRankById = new Map(
+      families.map((family) => {
+        const visibleChildren = visibleChildrenByFamilyId.get(family.node.id) ?? [];
+        const visiblePartners = visiblePartnersByFamilyId.get(family.node.id) ?? [];
+        const rank =
+          visibleChildren.length > 0
+            ? family.node.lineageDepth
+            : visiblePartners.reduce((maximum, id) => {
+                const node = validated.nodeById.get(id);
+                return Math.max(maximum, node?.lineageDepth ?? 0);
+              }, 0);
+        return [family.node.id, rank] as const;
+      }),
+    );
+    const familyXById = new Map(
+      families.map((family) => {
+        const partners = visiblePartnersByFamilyId.get(family.node.id) ?? [];
+        const anchors = partners.length > 0 ? partners : (visibleChildrenByFamilyId.get(family.node.id) ?? []);
+        return [
+          family.node.id,
+          anchors.reduce((sum, id) => sum + (xByNodeId.get(id) ?? 0), 0) / Math.max(1, anchors.length),
+        ] as const;
+      }),
+    );
+    const cardRight = selectedIndividuals.reduce(
+      (maximum, node) => Math.max(maximum, (xByNodeId.get(node.id) ?? 0) + nodeWidth / 2),
+      leftBoundary,
+    );
+    const crossGenerationFamilies = families.filter((family) =>
+      (visiblePartnersByFamilyId.get(family.node.id) ?? []).some(
+        (id) => validated.nodeById.get(id)?.lineageDepth !== familyRankById.get(family.node.id),
+      ),
+    );
+    const corridorXByFamilyId = new Map<GraphNodeId, number>();
+    crossGenerationFamilies.forEach((family, index) => {
+      const familyRank = familyRankById.get(family.node.id) ?? 0;
+      const firstRank = (visiblePartnersByFamilyId.get(family.node.id) ?? []).reduce(
+        (minimum, id) => Math.min(minimum, validated.nodeById.get(id)?.lineageDepth ?? familyRank),
+        familyRank,
+      );
+      const occupied: { minimum: number; maximum: number }[] = [];
+      selectedIndividuals
+        .filter((node) => node.lineageDepth > firstRank && node.lineageDepth <= familyRank)
+        .map((node) => ({
+          minimum: xByNodeId.get(node.id)! - nodeWidth / 2 - 12,
+          maximum: xByNodeId.get(node.id)! + nodeWidth / 2 + 12,
+        }))
+        .sort((left, right) => left.minimum - right.minimum)
+        .forEach((interval) => {
+          const previous = occupied.at(-1);
+          if (previous !== undefined && interval.minimum <= previous.maximum)
+            previous.maximum = Math.max(previous.maximum, interval.maximum);
+          else occupied.push(interval);
+        });
+      const familyX = familyXById.get(family.node.id) ?? 0;
+      const candidates = [leftBoundary - 24, cardRight + 32 + index * 18];
+      occupied.slice(1).forEach((interval, intervalIndex) => {
+        const left = occupied[intervalIndex]!.maximum;
+        const right = interval.minimum;
+        candidates.push(left, right, Math.max(left, Math.min(right, familyX)));
+      });
+      const corridor = candidates
+        .filter((x) => Array.from(corridorXByFamilyId.values()).every((existing) => Math.abs(existing - x) >= 8))
+        .sort((left, right) => Math.abs(left - familyX) - Math.abs(right - familyX) || left - right)[0];
+      corridorXByFamilyId.set(family.node.id, corridor ?? cardRight + 32 + index * 18);
+    });
+    const intervalsByRank = new Map<
+      number,
+      Array<{ readonly familyId: string; readonly minimumX: number; readonly maximumX: number }>
+    >();
+    families.forEach((family) => {
+      const points = [
+        familyXById.get(family.node.id) ?? 0,
+        ...(visiblePartnersByFamilyId.get(family.node.id) ?? []).map((id) => xByNodeId.get(id) ?? 0),
+        ...(visibleChildrenByFamilyId.get(family.node.id) ?? []).map((id) => xByNodeId.get(id) ?? 0),
+      ];
+      const corridor = corridorXByFamilyId.get(family.node.id);
+      if (corridor !== undefined) points.push(corridor);
+      const rank = familyRankById.get(family.node.id) ?? 0;
+      const intervals = intervalsByRank.get(rank) ?? [];
+      intervals.push({
+        familyId: family.node.id,
+        minimumX: points.reduce((minimum, x) => Math.min(minimum, x), Infinity),
+        maximumX: points.reduce((maximum, x) => Math.max(maximum, x), -Infinity),
+      });
+      intervalsByRank.set(rank, intervals);
+    });
+    const laneByFamilyId = new Map<string, number>();
+    const lanesByRank = new Map<number, number>();
+    intervalsByRank.forEach((intervals, rank) => {
+      const laneEnds: number[] = [];
+      intervals
+        .sort(
+          (left, right) =>
+            left.minimumX - right.minimumX ||
+            left.maximumX - right.maximumX ||
+            (left.familyId < right.familyId ? -1 : left.familyId > right.familyId ? 1 : 0),
+        )
+        .forEach((interval) => {
+          const available = laneEnds.findIndex((end) => end + 12 < interval.minimumX);
+          const lane = available === -1 ? laneEnds.length : available;
+          laneEnds[lane] = interval.maximumX;
+          laneByFamilyId.set(interval.familyId, lane);
+        });
+      lanesByRank.set(rank, laneEnds.length);
+    });
+    const ownRanks = new Set([...ranks, ...familyRankById.values()]);
+    if (sharedBands !== undefined && !sharedBands.aligned) {
+      ownRanks.forEach((rank) => sharedBands.ranks.add(rank));
+      lanesByRank.forEach((lanes, rank) =>
+        sharedBands.lanesByRank.set(rank, Math.max(lanes, sharedBands.lanesByRank.get(rank) ?? 0)),
+      );
+    }
+    const layoutRanks = Array.from(sharedBands?.aligned ? sharedBands.ranks : ownRanks).sort(
+      (left, right) => left - right,
+    );
+    const rowYByRank = new Map<number, number>();
+    let rowY = padding + nodeHeight / 2;
+    layoutRanks.forEach((rank, index) => {
+      const previousRank = layoutRanks[index - 1];
+      if (previousRank !== undefined) {
+        rowY +=
+          (rank - previousRank) * nodeHeight +
+          Math.max(
+            generationGap,
+            48 + ((sharedBands?.aligned ? sharedBands.lanesByRank : lanesByRank).get(previousRank) ?? 0) * 20,
+          ) +
+          Math.max(0, rank - previousRank - 1) * generationGap;
+      }
+      rowYByRank.set(rank, rowY);
+    });
+    const focusedNode = projection.focusNodeId === null ? undefined : validated.nodeById.get(projection.focusNodeId);
+    const individuals: KinshipGraphLayoutIndividual[] = selectedIndividuals.map((node) => ({
+      occurrenceId: `occurrence:${JSON.stringify(['individual', node.id])}`,
+      node,
+      sourceComponentId: validated.componentByNodeId.get(node.id)?.id as ComponentId,
+      relation: projection.relations.get(node.id) ?? 'relative',
+      generationOffset: focusedNode === undefined ? null : node.lineageDepth - focusedNode.lineageDepth,
+      focused: projection.focusNodeId === node.id,
+      x: xByNodeId.get(node.id) ?? 0,
+      y: rowYByRank.get(node.lineageDepth) ?? 0,
+      width: nodeWidth,
+      height: nodeHeight,
+    }));
+    const individualByNodeId = new Map(individuals.map((individual) => [individual.node.id, individual] as const));
+    const layoutFamilies: KinshipGraphLayoutFamily[] = families.map((family) => ({
+      occurrenceId: `occurrence:${JSON.stringify(['family', family.node.id])}`,
+      node: family.node,
+      sourceComponentId: validated.componentByNodeId.get(family.node.id)?.id as ComponentId,
+      partnerNodeIds: visiblePartnersByFamilyId.get(family.node.id) ?? [],
+      childNodeIds: visibleChildrenByFamilyId.get(family.node.id) ?? [],
+      x: familyXById.get(family.node.id) ?? 0,
+      y:
+        (rowYByRank.get(familyRankById.get(family.node.id) ?? 0) ?? 0) +
+        nodeHeight / 2 +
+        28 +
+        (laneByFamilyId.get(family.node.id) ?? 0) * 20,
+    }));
+    const familyByNodeId = new Map(layoutFamilies.map((family) => [family.node.id, family] as const));
+    const edges: KinshipGraphLayoutEdge[] = selectedEdges
+      .slice()
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+      .map((edge) => {
+        const family = familyByNodeId.get(edge.kind === 'partner' ? edge.targetNodeId : edge.sourceNodeId);
+        const individual = individualByNodeId.get(edge.kind === 'partner' ? edge.sourceNodeId : edge.targetNodeId);
+        if (!family || !individual)
+          throw new KinshipGraphError('INVALID_EDGE', 'A generation edge has no visible endpoint.', {
+            edgeId: edge.id,
+          });
+        const crossGeneration =
+          edge.kind === 'partner' && individual.node.lineageDepth !== familyRankById.get(family.node.id);
+        const corridorX = corridorXByFamilyId.get(family.node.id) ?? cardRight + 32;
+        const rawPoints =
+          edge.kind === 'child'
+            ? [
+                { x: family.x, y: family.y },
+                { x: individual.x, y: family.y },
+                { x: individual.x, y: individual.y - nodeHeight / 2 },
+              ]
+            : crossGeneration
+              ? [
+                  { x: individual.x, y: individual.y + nodeHeight / 2 },
+                  { x: individual.x, y: individual.y + nodeHeight / 2 + 12 },
+                  { x: corridorX, y: individual.y + nodeHeight / 2 + 12 },
+                  { x: corridorX, y: family.y },
+                  { x: family.x, y: family.y },
+                ]
+              : [
+                  { x: individual.x, y: individual.y + nodeHeight / 2 },
+                  { x: individual.x, y: family.y },
+                  { x: family.x, y: family.y },
+                ];
+        const points = rawPoints.filter(
+          (point, index) => index === 0 || point.x !== rawPoints[index - 1]?.x || point.y !== rawPoints[index - 1]?.y,
+        );
+        return {
+          occurrenceId: `occurrence:${JSON.stringify(['edge', edge.id])}`,
+          edge,
+          sourceOccurrenceId: edge.kind === 'partner' ? individual.occurrenceId : family.occurrenceId,
+          targetOccurrenceId: edge.kind === 'partner' ? family.occurrenceId : individual.occurrenceId,
+          points,
+          path: points.reduce(
+            (path, point, index) =>
+              index === 0
+                ? `M ${point.x} ${point.y}`
+                : `${path} ${points[index - 1]?.x === point.x ? 'V' : 'H'} ${points[index - 1]?.x === point.x ? point.y : point.x}`,
+            '',
+          ),
+        };
+      });
+    const components: KinshipGraphLayoutComponent[] = validated.components
+      .slice()
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+      .flatMap((component) => {
+        const componentIndividuals = individuals.filter(({ sourceComponentId }) => sourceComponentId === component.id);
+        if (componentIndividuals.length === 0) return [];
+        const componentFamilies = layoutFamilies.filter(({ sourceComponentId }) => sourceComponentId === component.id);
+        const componentEdges = edges.filter(
+          ({ edge }) => validated.componentByNodeId.get(edge.sourceNodeId)?.id === component.id,
+        );
+        const points = [
+          ...componentIndividuals.flatMap((individual) => [
+            { x: individual.x - nodeWidth / 2, y: individual.y - nodeHeight / 2 },
+            { x: individual.x + nodeWidth / 2, y: individual.y + nodeHeight / 2 },
+          ]),
+          ...componentFamilies.map(({ x, y }) => ({ x, y })),
+          ...componentEdges.flatMap(({ points }) => points),
+        ];
+        const bounds = points.reduce(
+          (result, point) => ({
+            left: Math.min(result.left, point.x),
+            right: Math.max(result.right, point.x),
+            top: Math.min(result.top, point.y),
+            bottom: Math.max(result.bottom, point.y),
+          }),
+          { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity },
+        );
+        return [
+          {
+            id: `view-component:${JSON.stringify(component.id)}`,
+            sourceComponentId: component.id,
+            individualOccurrenceIds: componentIndividuals.map(({ occurrenceId }) => occurrenceId),
+            familyOccurrenceIds: componentFamilies.map(({ occurrenceId }) => occurrenceId),
+            edgeOccurrenceIds: componentEdges.map(({ occurrenceId }) => occurrenceId),
+            x: bounds.left,
+            y: bounds.top,
+            width: bounds.right - bounds.left,
+            height: bounds.bottom - bounds.top,
+          },
+        ];
+      });
+    const width =
+      Math.max(
+        cardRight,
+        edges.reduce((maximum, edge) => edge.points.reduce((bound, point) => Math.max(bound, point.x), maximum), 0),
+      ) + padding;
+    const height =
+      Math.max(
+        individuals.reduce((maximum, individual) => Math.max(maximum, individual.y + nodeHeight / 2), 0),
+        layoutFamilies.reduce((maximum, family) => Math.max(maximum, family.y + 4), 0),
+      ) + padding;
+    if (
+      ![width, height].every(Number.isFinite) ||
+      individuals.some(({ x, y }) => ![x, y].every(Number.isFinite)) ||
+      edges.some(({ points }) => points.some(({ x, y }) => ![x, y].every(Number.isFinite)))
+    ) {
+      throw new KinshipGraphError(
+        'INVALID_OPTIONS',
+        'The configured geometry produces non-finite generation coordinates.',
+      );
+    }
+    return {
+      width,
+      height,
+      individuals,
+      families: layoutFamilies,
+      edges,
+      components,
+      founderGroups: [],
+      generationRows: ranks.map((rank) => ({ generation: rank + 1, y: rowYByRank.get(rank) ?? 0 })),
     };
   }
 
@@ -2256,12 +3070,15 @@ export type {
   KinshipGraphErrorCode,
   KinshipGraphErrorDetails,
   KinshipGraphFamilyNode,
+  KinshipGraphFounderGroup,
   KinshipGraphIndividual,
   KinshipGraphIndividualNode,
   KinshipGraphLayout,
   KinshipGraphLayoutComponent,
   KinshipGraphLayoutEdge,
   KinshipGraphLayoutFamily,
+  KinshipGraphLayoutFounderGroup,
+  KinshipGraphLayoutGenerationRow,
   KinshipGraphLayoutIndividual,
   KinshipGraphLayoutOptions,
   KinshipGraphNode,

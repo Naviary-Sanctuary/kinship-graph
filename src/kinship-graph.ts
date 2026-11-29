@@ -5,9 +5,12 @@ import { KinshipGraphLayoutEngine } from './layout.js';
 import type {
   KinshipGraphIndividual,
   KinshipGraphLayout,
+  KinshipGraphLayoutComponent,
   KinshipGraphLayoutEdge,
   KinshipGraphLayoutFamily,
   KinshipGraphLayoutIndividual,
+  KinshipGraphLayoutFounderGroup,
+  KinshipGraphLayoutGenerationRow,
   KinshipGraphLayoutOptions,
   KinshipGraphRenderInput,
 } from './model.js';
@@ -46,12 +49,19 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
   #options: Readonly<KinshipGraphOptions<TIndividual>> | null;
   readonly #height: number;
   readonly #minZoom: number;
+  #fitMinScale: number;
   readonly #maxZoom: number;
   readonly #zoomEnabled: boolean;
+  readonly #scrollEnabled: boolean;
   readonly #initialFit: boolean;
   readonly #instanceId: number;
   #svg: Selection<SVGSVGElement, unknown, null, undefined> | null;
+  #scrollContainer: Selection<HTMLDivElement, unknown, null, undefined> | null = null;
+  #scrollSurface: Selection<HTMLDivElement, unknown, null, undefined> | null = null;
+  #transform: ZoomTransform = zoomIdentity;
   #viewport: Selection<SVGGElement, unknown, null, undefined> | null;
+  #generationLayer: Selection<SVGGElement, unknown, null, undefined> | null;
+  #originLayer: Selection<SVGGElement, unknown, null, undefined> | null;
   #edgeLayer: Selection<SVGGElement, unknown, null, undefined> | null;
   #familyLayer: Selection<SVGGElement, unknown, null, undefined> | null;
   #nodeLayer: Selection<SVGGElement, unknown, null, undefined> | null;
@@ -119,6 +129,7 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
     }
     [
       ['zoom', options.zoom],
+      ['scroll', options.scroll],
       ['initialFit', options.initialFit],
     ].forEach(([name, value]) => {
       if (value !== undefined && typeof value !== 'boolean') {
@@ -141,6 +152,7 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
       ['getDescription', options.getDescription],
       ['getImage', options.getImage],
       ['getAriaLabel', options.getAriaLabel],
+      ['getGenerationLabel', options.getGenerationLabel],
       ['renderNode', options.renderNode],
       ['renderFamily', options.renderFamily],
       ['renderEdge', options.renderEdge],
@@ -160,8 +172,10 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
     this.#options = resolvedOptions;
     this.#height = height;
     this.#minZoom = minZoom;
+    this.#fitMinScale = minZoom;
     this.#maxZoom = maxZoom;
     this.#zoomEnabled = options.zoom ?? true;
+    this.#scrollEnabled = options.scroll ?? false;
     this.#initialFit = options.initialFit ?? true;
     const ownerDocument = resolvedContainer.ownerDocument as Document & { [key: symbol]: unknown };
     const previousInstanceId = ownerDocument[KINSHIP_GRAPH_INSTANCE_COUNTER];
@@ -173,7 +187,37 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
     this.#instanceId = instanceId;
 
     const descriptionId = `kinship-graph-${this.#instanceId}-description`;
-    const svg = select(resolvedContainer)
+    if (this.#scrollEnabled) {
+      this.#scrollContainer = select(resolvedContainer)
+        .append('div')
+        .attr('class', 'kinship-graph__scroll-container')
+        .attr('role', 'region')
+        .attr('aria-label', ariaLabel)
+        .attr('tabindex', 0)
+        .style('width', '100%')
+        .style('height', `${height}px`)
+        .style('overflow', 'auto')
+        .style('scrollbar-gutter', 'stable')
+        .style('overscroll-behavior', 'contain')
+        .on('scroll.kinship-graph', () => this.#handleScroll())
+        .on(
+          'wheel.kinship-graph',
+          (event: WheelEvent) => {
+            if (!event.shiftKey || event.ctrlKey || event.metaKey || event.deltaX !== 0) return;
+            const element = this.#scrollContainer?.node();
+            if (!element) return;
+            event.preventDefault();
+            const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientWidth : 1;
+            element.scrollLeft += event.deltaY * unit;
+          },
+          { passive: false },
+        );
+      this.#scrollSurface = this.#scrollContainer
+        .append('div')
+        .attr('class', 'kinship-graph__scroll-surface')
+        .style('position', 'relative');
+    }
+    const svg = select(this.#scrollSurface?.node() ?? resolvedContainer)
       .append('svg')
       .attr('id', `kinship-graph-${this.#instanceId}`)
       .attr('class', 'kinship-graph')
@@ -187,13 +231,15 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
       .style('display', 'block')
       .style('background', 'var(--kinship-graph-background, #eef7f3)')
       .style('touch-action', this.#zoomEnabled ? 'none' : 'auto');
-    svg.append('title').text(ariaLabel);
+    if (this.#scrollEnabled) svg.style('position', 'sticky').style('top', '0').style('left', '0');
     this.#description = svg
       .append<SVGDescElement>('desc')
       .attr('id', descriptionId)
       .text('No pedigree data has been rendered.');
     this.#defs = svg.append('defs');
     this.#viewport = svg.append('g').attr('class', 'kinship-graph__viewport');
+    this.#generationLayer = this.#viewport.append('g').attr('class', 'kinship-graph__generations');
+    this.#originLayer = this.#viewport.append('g').attr('class', 'kinship-graph__origins');
     this.#edgeLayer = this.#viewport.append('g').attr('class', 'kinship-graph__edges').attr('aria-hidden', 'true');
     this.#familyLayer = this.#viewport.append('g').attr('class', 'kinship-graph__families').attr('aria-hidden', 'true');
     this.#nodeLayer = this.#viewport.append('g').attr('class', 'kinship-graph__nodes');
@@ -207,7 +253,7 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
       .filter(KinshipGraph.#filterZoomEvent)
       .on('zoom.kinship-graph', (event: { readonly sourceEvent?: Event | null; readonly transform: ZoomTransform }) => {
         if (event.sourceEvent) this.#viewportFitted = false;
-        this.#viewport?.attr('transform', event.transform.toString());
+        this.#applyTransform(event.transform);
       });
     this.#zoomBehavior = zoomBehavior;
     if (this.#zoomEnabled) svg.call(zoomBehavior);
@@ -240,6 +286,16 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
       }
 
       const layout = KinshipGraph.layout(input, options as KinshipGraphLayoutOptions);
+      this.#assertActive();
+      const generationLabels = new Map(
+        (layout.generationRows ?? []).map(({ generation }) => {
+          const label = options.getGenerationLabel?.(generation) ?? `Generation ${generation}`;
+          if (typeof label !== 'string') {
+            throw new KinshipGraphError('INVALID_OPTIONS', 'getGenerationLabel must return a string.');
+          }
+          return [generation, label] as const;
+        }),
+      );
       this.#assertActive();
       const suppliedIndividuals = input.individuals;
       if (suppliedIndividuals !== undefined && !Array.isArray(suppliedIndividuals)) {
@@ -373,6 +429,7 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
       this.#description.text(
         `${uniqueIndividualCount} individuals, ${layout.families.length} families, ${layout.components.length} components.`,
       );
+      this.#renderStructure(layout, generationLabels);
       this.#renderEdges(layout.edges);
       this.#renderFamilies(layout.families);
       this.#renderNodes(renderedIndividuals);
@@ -425,11 +482,21 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
     return this.#layout;
   }
 
-  fit(): void {
+  fit(options: { readonly minScale?: number } = {}): void {
     this.#assertActive();
     if (this.#rendering) {
       throw new KinshipGraphError('RENDER_IN_PROGRESS', 'This KinshipGraph instance is already rendering.');
     }
+    if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+      throw new KinshipGraphError('INVALID_OPTIONS', 'fit options must be an object when supplied.');
+    }
+    const minScale = options.minScale === undefined ? this.#minZoom : options.minScale;
+    if (!Number.isFinite(minScale) || minScale < this.#minZoom || minScale > this.#maxZoom) {
+      throw new KinshipGraphError('INVALID_OPTIONS', 'fit minScale must be a finite number within the zoom limits.', {
+        option: 'minScale',
+      });
+    }
+    this.#fitMinScale = minScale;
     this.#syncViewport();
     this.#fitViewport();
   }
@@ -461,19 +528,140 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
     this.#svg?.interrupt().on('.zoom', null).on('.kinship-graph', null);
     this.#svg?.selectAll<SVGElement, unknown>('*').interrupt().on('.kinship-graph', null).datum(null);
     this.#svg?.datum(null).remove();
+    this.#scrollContainer?.on('.kinship-graph', null).remove();
     this.#layout = null;
     this.#renderedIndividuals = [];
     this.#rovingOccurrenceId = null;
     this.#container = null;
     this.#options = null;
     this.#svg = null;
+    this.#scrollContainer = null;
+    this.#scrollSurface = null;
     this.#viewport = null;
+    this.#generationLayer = null;
+    this.#originLayer = null;
     this.#edgeLayer = null;
     this.#familyLayer = null;
     this.#nodeLayer = null;
     this.#defs = null;
     this.#description = null;
     this.#zoomBehavior = null;
+  }
+
+  #renderStructure(layout: KinshipGraphLayout, generationLabels: ReadonlyMap<number, string>): void {
+    const generationLayer = this.#generationLayer;
+    const originLayer = this.#originLayer;
+    if (!generationLayer || !originLayer) {
+      throw new KinshipGraphError('DESTROYED', 'This KinshipGraph instance has been destroyed.');
+    }
+    generationLayer
+      .selectAll<SVGRectElement, KinshipGraphLayoutComponent>('rect.kinship-graph__component')
+      .data(this.#options?.layoutMode === 'generations' ? layout.components : [], ({ id }) => id)
+      .join('rect')
+      .attr('class', 'kinship-graph__component')
+      .attr('data-component-id', ({ sourceComponentId }) => sourceComponentId)
+      .attr('x', ({ x }) => x)
+      .attr('y', ({ y }) => y)
+      .attr('width', ({ width }) => width)
+      .attr('height', ({ height }) => height)
+      .attr('rx', 16)
+      .attr('fill', 'var(--kinship-graph-component-fill, #f8fbf9)')
+      .attr('stroke', 'var(--kinship-graph-component-stroke, #dce6e2)')
+      .attr('stroke-width', 1)
+      .attr('vector-effect', 'non-scaling-stroke')
+      .attr('aria-hidden', 'true')
+      .attr('pointer-events', 'none')
+      .lower();
+    const rows = generationLayer
+      .selectAll<SVGGElement, KinshipGraphLayoutGenerationRow>('g.kinship-graph__generation')
+      .data(layout.generationRows ?? [], ({ generation }) => generation)
+      .join((enter) => {
+        const row = enter.append('g').attr('class', 'kinship-graph__generation');
+        row.append('line').attr('aria-hidden', 'true');
+        row.append('text');
+        return row;
+      })
+      .attr('data-generation', ({ generation }) => generation)
+      .attr('transform', ({ y }) => `translate(0 ${y})`)
+      .attr('pointer-events', 'none')
+      .order();
+    rows
+      .select('line')
+      .attr('x1', 96)
+      .attr('x2', Math.max(96, layout.width - 24))
+      .attr('stroke', 'var(--kinship-graph-generation-line, #dce6e2)')
+      .attr('stroke-width', 1)
+      .attr('stroke-dasharray', '2 6')
+      .attr('vector-effect', 'non-scaling-stroke');
+    rows
+      .select('text')
+      .attr('x', 24)
+      .attr('dominant-baseline', 'middle')
+      .attr('font-family', 'var(--kinship-graph-font, ui-sans-serif, system-ui, sans-serif)')
+      .attr('font-size', 13)
+      .attr('font-weight', 600)
+      .attr('fill', 'var(--kinship-graph-muted-text, #65756f)')
+      .text(({ generation }) => generationLabels.get(generation) ?? '');
+
+    const groups = originLayer
+      .selectAll<SVGGElement, KinshipGraphLayoutFounderGroup>('g.kinship-graph__origin')
+      .data(layout.founderGroups ?? [], ({ id }) => id)
+      .join((enter) => {
+        const group = enter.append('g').attr('class', 'kinship-graph__origin');
+        group.append('g').attr('class', 'kinship-graph__origin-connectors').attr('aria-hidden', 'true');
+        group.append('rect').attr('aria-hidden', 'true');
+        group.append('text').attr('aria-hidden', 'true');
+        group.append('title');
+        return group;
+      })
+      .attr('data-origin-id', ({ id }) => id)
+      .attr('role', 'group')
+      .attr('aria-label', ({ label, individualOccurrenceIds }) => `${label} (${individualOccurrenceIds.length})`)
+      .attr('pointer-events', 'none')
+      .order();
+    groups.select('title').text(({ label }) => label);
+    groups
+      .select('rect')
+      .attr('x', ({ x, width }) => x - width / 2)
+      .attr('y', ({ y, height }) => y - height / 2)
+      .attr('width', ({ width }) => width)
+      .attr('height', ({ height }) => height)
+      .attr('rx', 20)
+      .attr('fill', 'var(--kinship-graph-origin-fill, #eaf4ef)')
+      .attr('stroke', 'var(--kinship-graph-origin-stroke, #9fb9ad)')
+      .attr('stroke-width', 1)
+      .attr('vector-effect', 'non-scaling-stroke');
+    groups
+      .select('text')
+      .attr('x', ({ x }) => x)
+      .attr('y', ({ y }) => y)
+      .attr('text-anchor', 'middle')
+      .attr('dominant-baseline', 'middle')
+      .attr('font-family', 'var(--kinship-graph-font, ui-sans-serif, system-ui, sans-serif)')
+      .attr('font-size', 50)
+      .attr('font-weight', 700)
+      .attr('fill', 'var(--kinship-graph-origin-text, #245844)')
+      .text(({ label, width }) => {
+        const characters = Array.from(label);
+        const maximum = Math.max(3, Math.floor((width - 48) / 50));
+        return characters.length > maximum ? `${characters.slice(0, maximum - 1).join('')}…` : label;
+      });
+    groups
+      .select<SVGGElement>('g.kinship-graph__origin-connectors')
+      .selectAll<SVGPathElement, KinshipGraphLayoutFounderGroup['connectors'][number]>('path')
+      .data(
+        ({ connectors }) => connectors,
+        ({ targetOccurrenceId }) => targetOccurrenceId,
+      )
+      .join('path')
+      .attr('class', 'kinship-graph__origin-connector')
+      .attr('d', ({ path }) => path)
+      .attr('fill', 'none')
+      .attr('stroke', 'var(--kinship-graph-origin-line, #9fb9ad)')
+      .attr('stroke-dasharray', '5 5')
+      .attr('stroke-linecap', 'round')
+      .attr('stroke-width', 1.5)
+      .attr('vector-effect', 'non-scaling-stroke');
   }
 
   #renderEdges(layoutEdges: readonly KinshipGraphLayoutEdge[]): void {
@@ -503,13 +691,23 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
   #renderFamilies(layoutFamilies: readonly KinshipGraphLayoutFamily[]): void {
     const familyLayer = this.#familyLayer;
     if (!familyLayer) throw new KinshipGraphError('DESTROYED', 'This KinshipGraph instance has been destroyed.');
-    familyLayer
+    const families = familyLayer
       .selectAll<SVGGElement, KinshipGraphLayoutFamily>('g.kinship-graph__family')
       .data(layoutFamilies, ({ occurrenceId }) => occurrenceId)
       .join('g')
       .attr('class', 'kinship-graph__family')
       .attr('transform', ({ x, y }) => `translate(${x} ${y})`)
       .order();
+    families
+      .selectAll<SVGCircleElement, KinshipGraphLayoutFamily>('circle.kinship-graph__junction')
+      .data((family) => (this.#options?.layoutMode === 'generations' ? [family] : []))
+      .join('circle')
+      .attr('class', 'kinship-graph__junction')
+      .attr('r', 4)
+      .attr('fill', 'var(--kinship-graph-line, #607970)')
+      .attr('stroke', 'var(--kinship-graph-background, #eef7f3)')
+      .attr('stroke-width', 1)
+      .attr('vector-effect', 'non-scaling-stroke');
   }
 
   #renderNodes(renderedIndividuals: readonly KinshipGraphRenderedIndividual<TIndividual>[]): void {
@@ -581,6 +779,7 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
       .on('keydown.kinship-graph', (event: KeyboardEvent, rendered) => this.#handleNodeKeydown(event, rendered))
       .on('focus.kinship-graph', (event: FocusEvent, rendered) => {
         this.#setRovingNode(rendered.layoutNode.occurrenceId);
+        if (this.#scrollEnabled) this.#revealNode(rendered.layoutNode);
         select(event.currentTarget as SVGGElement)
           .select<SVGCircleElement>('circle.kinship-graph__focus-ring')
           .attr('opacity', 1)
@@ -756,17 +955,23 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
     const scale = Math.min(
       this.#maxZoom,
       Math.max(
-        this.#minZoom,
+        this.#fitMinScale,
         Math.min(usableWidth / Math.max(1, this.#layout.width), usableHeight / Math.max(1, this.#layout.height)),
       ),
     );
+    const focused = this.#scrollEnabled ? this.#layout.individuals.find(({ focused }) => focused) : undefined;
+    const centeredX = (viewport.width - this.#layout.width * scale) / 2;
+    const centeredY = (viewport.height - this.#layout.height * scale) / 2;
     const transform = zoomIdentity
-      .translate((viewport.width - this.#layout.width * scale) / 2, (viewport.height - this.#layout.height * scale) / 2)
+      .translate(
+        this.#scrollEnabled && centeredX < 0 ? (focused ? viewport.width / 2 - focused.x * scale : 0) : centeredX,
+        this.#scrollEnabled && centeredY < 0 ? (focused ? viewport.height / 2 - focused.y * scale : 0) : centeredY,
+      )
       .scale(scale);
     if (this.#zoomEnabled && this.#zoomBehavior) {
       svg.call(this.#zoomBehavior.transform, transform);
     } else {
-      viewportElement.attr('transform', transform.toString());
+      this.#applyTransform(transform);
     }
     this.#viewportFitted = true;
   }
@@ -775,6 +980,70 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
     if (this.#destroyed || !this.#svg) return;
     const viewport = this.#viewportSize();
     this.#svg.attr('viewBox', `0 0 ${viewport.width} ${viewport.height}`).attr('height', viewport.height);
+    if (this.#scrollEnabled) this.#applyTransform(this.#transform);
+  }
+
+  #applyTransform(transform: ZoomTransform): void {
+    const scrollContainer = this.#scrollContainer?.node();
+    const surface = this.#scrollSurface;
+    if (!scrollContainer || !surface) {
+      this.#transform = transform;
+      this.#viewport?.attr('transform', transform.toString());
+      return;
+    }
+
+    let viewport = this.#viewportSize();
+    const scaledWidth = (this.#layout?.width ?? 0) * transform.k;
+    const scaledHeight = (this.#layout?.height ?? 0) * transform.k;
+    surface
+      .style('width', `${Math.max(viewport.width, scaledWidth)}px`)
+      .style('height', `${Math.max(viewport.height, scaledHeight)}px`);
+    // Native scrollbars can reduce the usable viewport on platforms without overlay scrollbars.
+    viewport = this.#viewportSize();
+    surface
+      .style('width', `${Math.max(viewport.width, scaledWidth)}px`)
+      .style('height', `${Math.max(viewport.height, scaledHeight)}px`);
+    this.#svg
+      ?.attr('width', viewport.width)
+      .attr('height', viewport.height)
+      .attr('viewBox', `0 0 ${viewport.width} ${viewport.height}`);
+    const offsetX = Math.max(0, (viewport.width - scaledWidth) / 2);
+    const offsetY = Math.max(0, (viewport.height - scaledHeight) / 2);
+    scrollContainer.scrollLeft = Math.max(0, Math.min(scaledWidth - viewport.width, offsetX - transform.x));
+    scrollContainer.scrollTop = Math.max(0, Math.min(scaledHeight - viewport.height, offsetY - transform.y));
+    this.#transform = zoomIdentity
+      .translate(offsetX - scrollContainer.scrollLeft, offsetY - scrollContainer.scrollTop)
+      .scale(transform.k);
+    this.#svg?.property('__zoom', this.#transform);
+    this.#viewport?.attr('transform', this.#transform.toString());
+  }
+
+  #handleScroll(): void {
+    const element = this.#scrollContainer?.node();
+    if (!element || !this.#layout || this.#destroyed) return;
+    const viewport = this.#viewportSize();
+    const offsetX = Math.max(0, (viewport.width - this.#layout.width * this.#transform.k) / 2);
+    const offsetY = Math.max(0, (viewport.height - this.#layout.height * this.#transform.k) / 2);
+    const transform = zoomIdentity
+      .translate(offsetX - element.scrollLeft, offsetY - element.scrollTop)
+      .scale(this.#transform.k);
+    if (Math.abs(transform.x - this.#transform.x) < 0.5 && Math.abs(transform.y - this.#transform.y) < 0.5) return;
+    this.#viewportFitted = false;
+    this.#applyTransform(transform);
+  }
+
+  #revealNode(node: KinshipGraphLayoutIndividual): void {
+    const viewport = this.#viewportSize();
+    const { x, y, k } = this.#transform;
+    const left = (node.x - node.width / 2) * k + x;
+    const right = (node.x + node.width / 2) * k + x;
+    const top = (node.y - node.height / 2) * k + y;
+    const bottom = (node.y + node.height / 2) * k + y;
+    const nextX = left < 16 ? x + 16 - left : right > viewport.width - 16 ? x + viewport.width - 16 - right : x;
+    const nextY = top < 16 ? y + 16 - top : bottom > viewport.height - 16 ? y + viewport.height - 16 - bottom : y;
+    if (nextX === x && nextY === y) return;
+    this.#viewportFitted = false;
+    this.#applyTransform(zoomIdentity.translate(nextX, nextY).scale(k));
   }
 
   #viewportSize(): { readonly width: number; readonly height: number } {
@@ -782,9 +1051,17 @@ export class KinshipGraph<TIndividual extends KinshipGraphIndividual = KinshipGr
       throw new KinshipGraphError('DESTROYED', 'This KinshipGraph instance has been destroyed.');
     }
     const bounds = this.#container.getBoundingClientRect();
+    const scrollContainer = this.#scrollContainer?.node();
     return {
-      width: this.#container.clientWidth > 0 ? this.#container.clientWidth : bounds.width > 0 ? bounds.width : 800,
-      height: this.#height,
+      width:
+        scrollContainer && scrollContainer.clientWidth > 0
+          ? scrollContainer.clientWidth
+          : this.#container.clientWidth > 0
+            ? this.#container.clientWidth
+            : bounds.width > 0
+              ? bounds.width
+              : 800,
+      height: scrollContainer && scrollContainer.clientHeight > 0 ? scrollContainer.clientHeight : this.#height,
     };
   }
 

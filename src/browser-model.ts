@@ -36,6 +36,7 @@ export interface KinshipGraphOptions<
   readonly minZoom?: number;
   readonly maxZoom?: number;
   readonly zoom?: boolean;
+  readonly scroll?: boolean;
   readonly initialFit?: boolean;
   readonly ariaLabel?: string;
   readonly defaultImage?: string | null;
@@ -49,6 +50,7 @@ export interface KinshipGraphOptions<
     node: KinshipGraphIndividualNode,
   ) => string | null | undefined;
   readonly getAriaLabel?: (individual: TIndividual | undefined, node: KinshipGraphLayoutIndividual) => string;
+  readonly getGenerationLabel?: (generation: number) => string;
   readonly renderNode?: (context: KinshipGraphNodeRenderContext<TIndividual>) => void;
   readonly renderFamily?: (context: KinshipGraphFamilyRenderContext) => void;
   readonly renderEdge?: (context: KinshipGraphEdgeRenderContext) => void;

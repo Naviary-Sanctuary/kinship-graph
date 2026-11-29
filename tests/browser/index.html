@@ -27,6 +27,11 @@
         width: 420px;
       }
 
+      #scroll {
+        width: 420px;
+        min-height: 300px;
+      }
+
       [data-owner-content] {
         display: block;
         padding: 4px 8px;
@@ -40,6 +45,10 @@
       </div>
       <div id="secondary" class="graph-host">
         <span data-owner-content="secondary">Host-owned secondary content</span>
+      </div>
+      <div id="generations" class="graph-host"></div>
+      <div id="scroll" class="graph-host">
+        <span data-owner-content="scroll">Host-owned scroll content</span>
       </div>
     </main>
     <script type="module" src="./main.ts"></script>

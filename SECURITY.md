@@ -85,6 +85,6 @@ from latency-sensitive request handlers.
 
 ## Dependency reporting
 
-D3 is a peer dependency and is supplied by the integrating application. Include
-the installed D3 version when reporting a dependency-related issue and keep it
-within the supported range declared in `package.json`.
+D3 is a runtime dependency installed with the renderer. Include the installed
+renderer and D3 versions when reporting a dependency-related issue and keep
+dependencies within the supported ranges declared in `package.json`.
