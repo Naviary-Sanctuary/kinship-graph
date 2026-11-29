@@ -28,37 +28,25 @@ layout for server-side work.
 
 ## Install
 
-This README documents the `kinship-graph` `0.2.0` API, which consumes
-the schema version `1` produced by `kinship` `0.2.x`. The legacy `kinship`
-`0.1.x` API is incompatible with these examples.
-
 Applications that receive schema version `1` JSON from a backend need only the
-renderer:
+renderer. D3 is installed automatically as a runtime dependency.
 
 ```bash
-npm install @naviary-sanctuary/kinship-graph@^0.2.0
+npm install @naviary-sanctuary/kinship-graph@^0.3.2
 ```
 
-`d3` is a runtime dependency and is installed automatically with the renderer.
-Applications upgrading from `0.1.0` can remove their direct `d3` dependency if
-they do not use D3 themselves.
 The package is ESM-only, uses `import` exports, and supports Node.js 20.19 or
-newer. Browser rendering requires a DOM; server code should use the `/layout`
-entrypoint.
+newer. Browser rendering requires a DOM. Server code can use the `/layout` entrypoint.
 
-Install `kinship` separately only when the same runtime also builds topology:
+Install `kinship` in the application that builds the topology.
 
 ```bash
-npm install @naviary-sanctuary/kinship@^0.2.0
+npm install @naviary-sanctuary/kinship@^0.2.1
 ```
-
-`kinship` is not a runtime or peer dependency of `kinship-graph`. A normal
-frontend receives `result.graph` from its backend rather than bundling the
-topology engine.
 
 ## End-to-end quick start
 
-This same-runtime example shows the complete topology-to-renderer handoff:
+With a `<div id="pedigree"></div>` on the page, build and render a family with two parents and one child.
 
 ```ts
 import { Kinship } from '@naviary-sanctuary/kinship';
@@ -85,9 +73,9 @@ const result = new Kinship({
 }).build();
 
 if (!result.ok) {
-  // Map the structured issues to the application's validation contract.
-  throw new Error('Pedigree input is invalid.');
+  throw new Error('Pedigree input is invalid.', { cause: result.issues });
 }
+result.issues.forEach(({ code }) => console.warn(code));
 
 const graph = new KinshipGraph('#pedigree', {
   height: 680,
@@ -107,12 +95,18 @@ graph.render({
 });
 ```
 
-Successful builds may still include warnings. Preserve `result.issues` in the
-API response or application state and handle them separately; `kinship-graph`
-accepts only `result.graph` and neither displays nor discards build issues.
+If the mother's record is missing but the child still references her ID, the
+build succeeds with an `UNRESOLVED_INDIVIDUAL` warning and the renderer draws
+her with a dashed outline. On the server, serialize the `build()` result so
+the client receives all issues, including a parentage cycle and a role conflict
+reported in the same failed build. Pass `result.graph` to the renderer only
+when `result.ok` is true.
 
-The presentation records are joined by `individualId`. They may contain any
-additional application fields.
+The renderer joins presentation records by `individualId`. They may contain any
+additional application fields. Parentage comes from `fatherId` and `motherId`.
+When constructing `Kinship`, include historical records in the optional
+`pairs` array only if those pairings belong in the view. See the
+[kinship 0.2.1 input contract](https://github.com/Naviary-Sanctuary/kinship/blob/v0.2.1/README.md#source-of-truth-rules).
 
 ## Input contract
 

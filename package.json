@@ -1,6 +1,6 @@
 {
   "name": "@naviary-sanctuary/kinship-graph",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "A deterministic D3 pedigree graph renderer for kinship schema v1.",
   "keywords": [
     "d3",

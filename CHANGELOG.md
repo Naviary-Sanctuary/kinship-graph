@@ -4,6 +4,16 @@ All notable changes are documented here. This project follows Semantic
 Versioning, with the usual pre-1.0 allowance for breaking changes in minor
 versions.
 
+## [0.3.2] - 2026-11-29
+
+### Compatibility
+
+- CI verifies the packed renderer against `@naviary-sanctuary/kinship@0.2.1`,
+  including warning-bearing graphs after JSON transport. Releases repeat the
+  check with the latest compatible `0.2.x` patch.
+- Updated the installation and quick start for the published packages, including
+  how to handle build warnings and errors at the API boundary.
+
 ## [0.3.1] - 2026-10-15
 
 ### Changed

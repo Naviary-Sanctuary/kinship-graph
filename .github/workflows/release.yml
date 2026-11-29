@@ -69,7 +69,7 @@ jobs:
         run: |
           mkdir -p /tmp/kinship-graph-release-consumer
           cp .github/package-smoke/package.json /tmp/kinship-graph-release-consumer/package.json
-          npm install --ignore-scripts --strict-peer-deps --prefix /tmp/kinship-graph-release-consumer @naviary-sanctuary/kinship@^0.2.0 /tmp/kinship-graph-release-package/*.tgz
+          npm install --ignore-scripts --strict-peer-deps --prefix /tmp/kinship-graph-release-consumer @naviary-sanctuary/kinship@^0.2.1 /tmp/kinship-graph-release-package/*.tgz
           cp .github/package-smoke/consumer.mts /tmp/kinship-graph-release-consumer/consumer.mts
           cp .github/package-smoke/headless.mts /tmp/kinship-graph-release-consumer/headless.mts
           cp .github/package-smoke/kinship-contract.mts /tmp/kinship-graph-release-consumer/kinship-contract.mts
@@ -121,17 +121,7 @@ jobs:
 
       - name: Verify exact kinship type and runtime contract
         working-directory: /tmp/kinship-graph-release-consumer
-        run: |
-          ${{ github.workspace }}/node_modules/.bin/tsc \
-            --strict \
-            --skipLibCheck false \
-            --target ES2023 \
-            --lib ES2023 \
-            --module NodeNext \
-            --moduleResolution NodeNext \
-            --outDir .kinship-contract-dist \
-            kinship-contract.mts
-          node .kinship-contract-dist/kinship-contract.mjs
+        run: PATH="$GITHUB_WORKSPACE/node_modules/.bin:$PATH" npm run test:kinship
 
       - name: Consume exact release artifact in Node.js
         working-directory: /tmp/kinship-graph-release-consumer
