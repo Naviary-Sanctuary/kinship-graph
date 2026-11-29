@@ -222,12 +222,14 @@ if (!primaryElement || !secondaryElement) {
 
 const invalidOptionErrors = [
   ['zoom', { zoom: 'true' }],
+  ['scroll', { scroll: 'true' }],
   ['initialFit', { initialFit: 1 }],
   ['defaultImage', { defaultImage: ' ' }],
   ['getLabel', { getLabel: 'invalid' }],
   ['getDescription', { getDescription: 'invalid' }],
   ['getImage', { getImage: 'invalid' }],
   ['getAriaLabel', { getAriaLabel: 'invalid' }],
+  ['getGenerationLabel', { getGenerationLabel: 'invalid' }],
   ['renderNode', { renderNode: true }],
   ['renderFamily', { renderFamily: true }],
   ['renderEdge', { renderEdge: true }],
@@ -286,11 +288,40 @@ secondary.render({
   })),
 });
 
+const generations = new KinshipGraph('#generations', {
+  height: 560,
+  layoutMode: 'generations',
+  getGenerationLabel: (generation) => `${generation}세대`,
+});
+generations.render({
+  ...fullInput,
+  founderGroups: [
+    { id: 'aa', label: 'aa', individualIds: ['grandfather', 'grandmother'] },
+    { id: 'bb', label: 'bb', individualIds: ['partner'] },
+  ],
+});
+
+const scroll = new KinshipGraph('#scroll', {
+  height: 300,
+  scroll: true,
+  initialFit: false,
+  minZoom: 0.01,
+  layoutMode: 'generations',
+  nodeWidth: 320,
+  nodeHeight: 200,
+  horizontalGap: 120,
+  generationGap: 200,
+});
+scroll.render(fullInput);
+scroll.fit({ minScale: 0.8 });
+
 declare global {
   interface Window {
     kinshipGraphHarness: {
       readonly primary: KinshipGraph;
       readonly secondary: KinshipGraph;
+      readonly generations: KinshipGraph;
+      readonly scroll: KinshipGraph;
       readonly fullInput: KinshipGraphRenderInput;
       readonly focusedInput: KinshipGraphRenderInput;
       readonly callbacks: typeof callbacks;
@@ -303,6 +334,8 @@ declare global {
 window.kinshipGraphHarness = {
   primary,
   secondary,
+  generations,
+  scroll,
   fullInput,
   focusedInput,
   callbacks,

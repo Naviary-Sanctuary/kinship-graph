@@ -32,10 +32,12 @@ const graph = {
 
 const input: KinshipGraphRenderInput = {
   graph,
+  founderGroups: [{ id: 'aa', label: 'aa', individualIds: ['bird'] }],
   focusId: 'bird',
   depth: 0,
 };
 const options: KinshipGraphLayoutOptions = {
+  layoutMode: 'generations',
   nodeWidth: 144,
   nodeHeight: 148,
 };

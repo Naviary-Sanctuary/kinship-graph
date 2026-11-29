@@ -36,7 +36,7 @@ must not import from it.
 - Preserve cleanup, runtime validation, view budgets, keyboard access, visible
   focus, and accessible labels as release requirements.
 - Avoid new runtime dependencies unless a measured requirement cannot be met by
-  the platform or current D3 peer.
+  the platform or the existing D3 runtime dependency.
 
 ## Local validation
 

@@ -164,18 +164,19 @@ jobs:
           npm pack --json --pack-destination /tmp/kinship-graph-package > /tmp/kinship-graph-package/pack.json
           node .github/package-smoke/assert-package.mjs /tmp/kinship-graph-package/pack.json
 
-      - name: Install packed artifact and D3 peer
+      - name: Install packed artifact without application D3 dependency
         run: |
           mkdir -p /tmp/kinship-graph-package-consumer
           cp .github/package-smoke/package.json /tmp/kinship-graph-package-consumer/package.json
-          npm install --ignore-scripts --strict-peer-deps --prefix /tmp/kinship-graph-package-consumer d3@7.9.0 /tmp/kinship-graph-package/*.tgz
+          npm install --ignore-scripts --strict-peer-deps --prefix /tmp/kinship-graph-package-consumer /tmp/kinship-graph-package/*.tgz
           cp .github/package-smoke/consumer.mts /tmp/kinship-graph-package-consumer/consumer.mts
           cp .github/package-smoke/headless.mts /tmp/kinship-graph-package-consumer/headless.mts
+          cp .github/package-smoke/kinship-contract.mts /tmp/kinship-graph-package-consumer/kinship-contract.mts
           cp .github/package-smoke/runtime.mjs /tmp/kinship-graph-package-consumer/runtime.mjs
           cp -R .github/package-smoke/browser /tmp/kinship-graph-package-consumer/browser
           cp -R /tmp/kinship-graph-package-consumer/node_modules/@naviary-sanctuary/kinship-graph /tmp/kinship-graph-package-consumer/package-copy
 
-      - name: Verify one compatible D3 peer
+      - name: Verify transitive D3 dependency
         run: npm ls --prefix /tmp/kinship-graph-package-consumer d3
 
       - name: Typecheck packed artifact with NodeNext resolution
@@ -232,3 +233,9 @@ jobs:
 
       - name: Run packed artifact in Chromium
         run: node .github/package-smoke/packed-browser-smoke.mjs /tmp/kinship-graph-package-consumer/browser-dist
+
+      - name: Verify kinship 0.2.1 type and runtime contract
+        working-directory: /tmp/kinship-graph-package-consumer
+        run: |
+          npm install --no-save --ignore-scripts --strict-peer-deps @naviary-sanctuary/kinship@0.2.1
+          PATH="$GITHUB_WORKSPACE/node_modules/.bin:$PATH" npm run test:kinship

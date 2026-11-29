@@ -1038,6 +1038,607 @@ describe('KinshipGraphLayoutEngine focus projection', () => {
   });
 });
 
+describe('KinshipGraphLayoutEngine generation layout', () => {
+  const origins = [
+    { id: 'aa', label: 'aa', individualIds: [ROWAN.individualId, IRIS.individualId] },
+    { id: 'bb', label: 'bb', individualIds: [MARA.individualId, SORA.individualId, AVA.individualId] },
+  ];
+
+  test('groups founders above their own first-generation cards without changing topology', () => {
+    const before = JSON.stringify(REFERENCE_GRAPH);
+    const layout = new KinshipGraphLayoutEngine({ layoutMode: 'generations' }).layout({
+      graph: REFERENCE_GRAPH,
+      founderGroups: origins,
+    });
+    const firstGeneration = layout.individuals
+      .filter(({ node }) => node.lineageDepth === 0)
+      .sort((left, right) => left.x - right.x);
+
+    expect(firstGeneration.map(({ node }) => node.individualId).sort()).toEqual([
+      'ava',
+      'iris',
+      'mara',
+      'rowan',
+      'sora',
+    ]);
+    expect(layout.founderGroups?.map(({ label, connectors }) => [label, connectors.length])).toEqual([
+      ['aa', 2],
+      ['bb', 3],
+    ]);
+    expect(layout.individuals).toHaveLength(REFERENCE_INDIVIDUALS.length);
+    expect(layout.families).toHaveLength(REFERENCE_FAMILIES.length);
+    expect(layout.edges).toHaveLength(REFERENCE_EDGES.length);
+    expect(JSON.stringify(REFERENCE_GRAPH)).toBe(before);
+    layout.founderGroups?.forEach((group) => {
+      expect(group.width).toBe(640);
+      expect(group.height).toBe(144);
+      group.connectors.forEach((connector) => {
+        const target = layout.individuals.find(({ occurrenceId }) => occurrenceId === connector.targetOccurrenceId)!;
+        expect(target.node.lineageDepth).toBe(0);
+        expect(group.y + group.height / 2).toBeLessThan(target.y - target.height / 2);
+        expect(group.individualOccurrenceIds).toContain(target.occurrenceId);
+        expect(connector.points[0]).toEqual({ x: group.x, y: group.y + group.height / 2 });
+        expect(connector.points.at(-1)).toEqual({ x: target.x, y: target.y - target.height / 2 });
+        expect(connector.path.startsWith('M ')).toBe(true);
+      });
+    });
+  });
+
+  test('keeps a pair from different origins on one generation without breaking either origin group', () => {
+    const layout = new KinshipGraphLayoutEngine({ layoutMode: 'generations' }).layout({
+      graph: PAIR_GRAPH,
+      founderGroups: [
+        { id: 'aa', label: 'aa', individualIds: [PAIR_MALE.individualId] },
+        { id: 'bb', label: 'bb', individualIds: [PAIR_FEMALE.individualId] },
+      ],
+    });
+    expect(layout.founderGroups).toHaveLength(2);
+    expect(layout.individuals[0]?.y).toBe(layout.individuals[1]?.y);
+    expect(layout.families[0]?.y).toBeGreaterThan(layout.individuals[0]!.y);
+    expect(layout.edges).toHaveLength(2);
+    expect(layout.individuals.every(({ x, width }) => x - width / 2 >= 128)).toBe(true);
+  });
+
+  test('aligns every generation globally across disconnected components and keeps every individual once', () => {
+    const graph = GraphFixture.graph(
+      [...REFERENCE_GRAPH.nodes, ...SINGLE_PARENT_GRAPH.nodes, ...DISCONNECTED_GRAPH.nodes],
+      [...REFERENCE_GRAPH.edges, ...SINGLE_PARENT_GRAPH.edges],
+      [...REFERENCE_GRAPH.components, ...SINGLE_PARENT_GRAPH.components, ...DISCONNECTED_GRAPH.components],
+    );
+    const layout = new KinshipGraphLayoutEngine({ layoutMode: 'generations' }).layout({
+      graph,
+      founderGroups: origins,
+    });
+    expect(new Set(layout.individuals.map(({ node }) => node.id)).size).toBe(layout.individuals.length);
+    expect(layout.generationRows?.map(({ generation }) => generation)).toEqual([1, 2, 3, 4]);
+    layout.generationRows?.forEach((row) => {
+      const members = layout.individuals.filter(({ node }) => node.lineageDepth + 1 === row.generation);
+      expect(members.every(({ y }) => y === row.y)).toBe(true);
+    });
+    expect(layout.components).toHaveLength(4);
+  });
+
+  test('keeps family blocks independent beneath one shared global origin', () => {
+    const graph = GraphFixture.graph(
+      [...REFERENCE_GRAPH.nodes, ...SINGLE_PARENT_GRAPH.nodes, ...DISCONNECTED_GRAPH.nodes],
+      [...REFERENCE_GRAPH.edges, ...SINGLE_PARENT_GRAPH.edges],
+      [...REFERENCE_GRAPH.components, ...SINGLE_PARENT_GRAPH.components, ...DISCONNECTED_GRAPH.components],
+    );
+    const founderGroups = [
+      {
+        id: 'shared',
+        label: 'Same origin',
+        individualIds: [ROWAN, IRIS, MARA, SORA, AVA, SINGLE_PARENT, ISOLATED_A, ISOLATED_B].map(
+          ({ individualId }) => individualId,
+        ),
+      },
+    ];
+    const layout = new KinshipGraphLayoutEngine({
+      layoutMode: 'generations',
+      generationGap: 1,
+      horizontalGap: 1,
+    }).layout({ graph, founderGroups });
+    expect(layout.components).toHaveLength(4);
+    expect(layout.founderGroups).toHaveLength(1);
+    expect(layout.founderGroups?.[0]?.id).toBe('shared');
+    expect(layout.founderGroups?.[0]?.individualOccurrenceIds).toHaveLength(8);
+    expect(layout.founderGroups?.every(({ label }) => label === 'Same origin')).toBe(true);
+    const ordered = layout.components.slice().sort((left, right) => left.x - right.x);
+    ordered.forEach((component, index) => {
+      const next = ordered[index + 1];
+      if (next !== undefined) expect(component.x + component.width).toBeLessThan(next.x);
+      const individuals = layout.individuals.filter(
+        ({ sourceComponentId }) => sourceComponentId === component.sourceComponentId,
+      );
+      const ids = new Set(individuals.map(({ occurrenceId }) => occurrenceId));
+      const origins = (layout.founderGroups ?? []).filter(({ individualOccurrenceIds }) =>
+        individualOccurrenceIds.some((id) => ids.has(id)),
+      );
+      expect(origins).toHaveLength(1);
+      expect(origins[0]!.y + origins[0]!.height / 2).toBeLessThan(component.y);
+      const points = [
+        ...individuals.flatMap(({ x, y, width, height }) => [
+          { x: x - width / 2, y: y - height / 2 },
+          { x: x + width / 2, y: y + height / 2 },
+        ]),
+        ...layout.edges
+          .filter(({ occurrenceId }) => component.edgeOccurrenceIds.includes(occurrenceId))
+          .flatMap(({ points }) => points),
+      ];
+      expect(
+        points.every(
+          ({ x, y }) =>
+            x >= component.x &&
+            x <= component.x + component.width &&
+            y >= component.y &&
+            y <= component.y + component.height,
+        ),
+      ).toBe(true);
+    });
+    layout.generationRows?.forEach(({ generation, y }) => {
+      expect(
+        layout.individuals
+          .filter(({ node }) => node.lineageDepth + 1 === generation)
+          .every((individual) => individual.y === y),
+      ).toBe(true);
+    });
+    expect(() =>
+      new KinshipGraphLayoutEngine({ layoutMode: 'generations', maxVisibleNodes: graph.nodes.length }).layout({
+        graph,
+        founderGroups,
+      }),
+    ).toThrow(KinshipGraphError);
+    expect(
+      new KinshipGraphLayoutEngine({ layoutMode: 'generations', maxVisibleNodes: graph.nodes.length + 1 }).layout({
+        graph,
+        founderGroups,
+      }).founderGroups,
+    ).toHaveLength(1);
+  });
+
+  test('branches one origin header to two complete independent families', () => {
+    const families = ['a', 'b'].map((id) => {
+      const father = GraphFixture.individual(`${id}-father`, 0, { gender: 'male' });
+      const mother = GraphFixture.individual(`${id}-mother`, 0, { gender: 'female' });
+      const children = Array.from({ length: 3 }, (_, index) => GraphFixture.individual(`${id}-child-${index}`, 1));
+      const family = GraphFixture.family(id);
+      const nodes = [father, mother, family, ...children];
+      return {
+        roots: [father, mother],
+        nodes,
+        edges: [
+          GraphFixture.partner(father, family, 'male'),
+          GraphFixture.partner(mother, family, 'female'),
+          ...children.map((child) => GraphFixture.child(family, child)),
+        ],
+        component: GraphFixture.component(id, nodes, [father.id, mother.id], 0, 1),
+      };
+    });
+    const graph = GraphFixture.graph(
+      families.flatMap(({ nodes }) => nodes),
+      families.flatMap(({ edges }) => edges),
+      families.map(({ component }) => component),
+    );
+    const layout = new KinshipGraphLayoutEngine({ layoutMode: 'generations' }).layout({
+      graph,
+      founderGroups: [
+        {
+          id: 'au',
+          label: '호주',
+          individualIds: families.flatMap(({ roots }) => roots.map(({ individualId }) => individualId)),
+        },
+      ],
+    });
+    expect(layout.individuals).toHaveLength(10);
+    expect(layout.components).toHaveLength(2);
+    expect(layout.founderGroups).toHaveLength(1);
+    const origin = layout.founderGroups![0]!;
+    expect(origin.id).toBe('au');
+    expect(origin.label).toBe('호주');
+    expect(origin.connectors).toHaveLength(4);
+    expect(
+      new Set(
+        origin.individualOccurrenceIds.map(
+          (id) => layout.individuals.find(({ occurrenceId }) => occurrenceId === id)!.sourceComponentId,
+        ),
+      ).size,
+    ).toBe(2);
+    expect(layout.components[0]!.x + layout.components[0]!.width).toBeLessThan(layout.components[1]!.x);
+  });
+
+  test('keeps distinct origin IDs and routes crowded headers in their own top area', () => {
+    const founderGroups = [ROWAN, IRIS, MARA, SORA, AVA].map(({ individualId }) => ({
+      id: individualId,
+      label: 'Same display label',
+      individualIds: [individualId],
+    }));
+    const engine = new KinshipGraphLayoutEngine({ layoutMode: 'generations', horizontalGap: 1, generationGap: 1 });
+    const layout = engine.layout({ graph: REFERENCE_GRAPH, founderGroups });
+    const origins = layout.founderGroups!.slice().sort((left, right) => left.x - right.x);
+    expect(origins).toHaveLength(5);
+    expect(new Set(origins.map(({ id }) => id)).size).toBe(5);
+    const firstGenerationTop = Math.min(...layout.individuals.map(({ y, height }) => y - height / 2));
+    origins.forEach((origin, index) => {
+      const next = origins[index + 1];
+      if (next !== undefined) expect(origin.x + origin.width / 2).toBeLessThan(next.x - next.width / 2);
+      expect(origin.y + origin.height / 2).toBeLessThan(firstGenerationTop);
+      origin.connectors.forEach(({ points }) => {
+        expect(
+          points.every(
+            ({ x, y }) => x >= 0 && x <= layout.width && y >= origin.y + origin.height / 2 && y <= firstGenerationTop,
+          ),
+        ).toBe(true);
+        expect(points[1]!.y).toBeGreaterThan(origin.y + origin.height / 2);
+        expect(points[1]!.y).toBeLessThan(firstGenerationTop);
+      });
+    });
+    expect(engine.layout({ graph: REFERENCE_GRAPH, founderGroups: founderGroups.slice().reverse() })).toEqual(layout);
+  });
+
+  test('packs family bounds with the configured gap and reserves generation-label space only once', () => {
+    const layout = new KinshipGraphLayoutEngine({ layoutMode: 'generations', componentGap: 37, padding: 19 }).layout({
+      graph: DISCONNECTED_GRAPH,
+      founderGroups: [
+        { id: 'shared', label: 'Same origin', individualIds: [ISOLATED_A.individualId, ISOLATED_B.individualId] },
+      ],
+    });
+    const first = layout.components[0]!;
+    const second = layout.components[1]!;
+    expect(first.x).toBe(19 + 80);
+    expect(second.x - (first.x + first.width)).toBe(37);
+    expect(layout.founderGroups).toHaveLength(1);
+    const origin = layout.founderGroups![0]!;
+    expect(layout.width).toBe(Math.max(second.x + second.width, origin.x + origin.width / 2) + 19);
+    expect(layout.founderGroups?.[0]?.individualOccurrenceIds).toHaveLength(2);
+    expect(layout.founderGroups?.[0]?.x).toBeGreaterThan(first.x);
+    expect(origin.x - origin.width / 2).toBeGreaterThanOrEqual(19 + 80);
+  });
+
+  test('preserves absolute generations in focused views and does not treat hidden parents as missing', () => {
+    const engine = new KinshipGraphLayoutEngine({ layoutMode: 'generations' });
+    const layout = engine.layout({
+      graph: REFERENCE_GRAPH,
+      founderGroups: origins,
+      focusId: NOA.individualId,
+      depth: 0,
+    });
+    expect(layout.individuals.find(({ focused }) => focused)?.node.individualId).toBe(NOA.individualId);
+    expect(layout.generationRows?.map(({ generation }) => generation)).toEqual([1, 3]);
+    expect(layout.founderGroups?.flatMap(({ individualOccurrenceIds }) => individualOccurrenceIds)).toHaveLength(2);
+    expect(layout.individuals.filter(({ node }) => node.individualId === NOA.individualId)).toHaveLength(1);
+    expect(() =>
+      engine.layout({
+        graph: REFERENCE_GRAPH,
+        focusId: NOA.individualId,
+        depth: 0,
+        founderGroups: [{ id: 'wrong', label: 'Not a founder', individualIds: [NOA.individualId] }],
+      }),
+    ).toThrow(KinshipGraphError);
+  });
+
+  test('routes cross-generation families outside every unrelated card with tight spacing', () => {
+    const layout = new KinshipGraphLayoutEngine({
+      layoutMode: 'generations',
+      generationGap: 1,
+      horizontalGap: 1,
+    }).layout({ graph: REFERENCE_GRAPH, founderGroups: origins });
+    const allPaths = [...layout.edges, ...(layout.founderGroups ?? []).flatMap(({ connectors }) => connectors)];
+    allPaths.forEach(({ points }) => {
+      points.forEach((point) => {
+        expect(Number.isFinite(point.x) && Number.isFinite(point.y)).toBe(true);
+        expect(point.x).toBeGreaterThanOrEqual(0);
+        expect(point.x).toBeLessThanOrEqual(layout.width);
+        expect(point.y).toBeGreaterThanOrEqual(0);
+        expect(point.y).toBeLessThanOrEqual(layout.height);
+      });
+      points.slice(1).forEach((point, index) => {
+        const previous = points[index]!;
+        expect(previous.x === point.x || previous.y === point.y).toBe(true);
+        layout.individuals.forEach((individual) => {
+          const left = individual.x - individual.width / 2;
+          const right = individual.x + individual.width / 2;
+          const top = individual.y - individual.height / 2;
+          const bottom = individual.y + individual.height / 2;
+          const crossesHorizontally =
+            previous.y === point.y &&
+            previous.y > top &&
+            previous.y < bottom &&
+            Math.max(Math.min(previous.x, point.x), left) < Math.min(Math.max(previous.x, point.x), right);
+          const crossesVertically =
+            previous.x === point.x &&
+            previous.x > left &&
+            previous.x < right &&
+            Math.max(Math.min(previous.y, point.y), top) < Math.min(Math.max(previous.y, point.y), bottom);
+          expect(crossesHorizontally || crossesVertically).toBe(false);
+        });
+      });
+    });
+    layout.individuals.forEach((left, index) => {
+      layout.individuals.slice(index + 1).forEach((right) => {
+        expect(
+          Math.abs(left.x - right.x) >= (left.width + right.width) / 2 ||
+            Math.abs(left.y - right.y) >= (left.height + right.height) / 2,
+        ).toBe(true);
+      });
+    });
+  });
+
+  test('keeps twenty parents and forty interleaved children in compact family blocks', () => {
+    const families = Array.from({ length: 10 }, (_, index) => {
+      const parents = [
+        GraphFixture.individual(`parent-${String(index).padStart(2, '0')}`, 0, { gender: 'male' }),
+        GraphFixture.individual(`parent-${String(19 - index).padStart(2, '0')}`, 0, { gender: 'female' }),
+      ] as const;
+      const children = Array.from({ length: 4 }, (_, childIndex) =>
+        GraphFixture.individual(`child-${String(childIndex * 10 + index).padStart(2, '0')}`, 1),
+      );
+      const family = GraphFixture.family(`family-${index}`);
+      const nodes = [...parents, family, ...children];
+      return {
+        family,
+        parents,
+        children,
+        nodes,
+        edges: [
+          GraphFixture.partner(parents[0], family, 'male'),
+          GraphFixture.partner(parents[1], family, 'female'),
+          ...children.map((child) => GraphFixture.child(family, child)),
+        ],
+        component: GraphFixture.component(
+          `family-${index}`,
+          nodes,
+          parents.map(({ id }) => id),
+          0,
+          1,
+        ),
+      };
+    });
+    const graph = GraphFixture.graph(
+      families.flatMap(({ nodes }) => nodes),
+      families.flatMap(({ edges }) => edges),
+      families.map(({ component }) => component),
+    );
+    const founderGroups = [
+      {
+        id: 'origin',
+        label: 'Origin',
+        individualIds: families.flatMap(({ parents }) => parents.map(({ individualId }) => individualId)),
+      },
+    ];
+    const engine = new KinshipGraphLayoutEngine({
+      layoutMode: 'generations',
+      nodeWidth: 196,
+      nodeHeight: 156,
+      horizontalGap: 32,
+      generationGap: 96,
+    });
+    const before = JSON.stringify(graph);
+    const layout = engine.layout({ graph, founderGroups });
+    expect(layout.individuals).toHaveLength(60);
+    expect(layout.edges).toHaveLength(60);
+    expect(new Set(layout.families.map(({ y }) => y)).size).toBe(1);
+    expect(layout.founderGroups?.[0]?.width).toBe(640);
+    const childrenInOrder = layout.individuals
+      .filter(({ node }) => node.lineageDepth === 1)
+      .sort((left, right) => left.x - right.x);
+    families.forEach(({ family, parents, children }) => {
+      const placed = layout.families.find(({ node }) => node.id === family.id)!;
+      const parentCards = parents.map(({ id }) => layout.individuals.find(({ node }) => node.id === id)!);
+      const childCards = children.map(({ id }) => layout.individuals.find(({ node }) => node.id === id)!);
+      expect(Math.abs(parentCards[0]!.x - parentCards[1]!.x)).toBeCloseTo(228, 8);
+      expect(placed.x).toBeCloseTo(childCards.reduce((sum, card) => sum + card.x, 0) / childCards.length, 8);
+      const firstIndex = childrenInOrder.findIndex(({ node }) => node.id === childCards[0]!.node.id);
+      expect(childrenInOrder.slice(firstIndex, firstIndex + 4).map(({ node }) => node.id)).toEqual(
+        children.map(({ id }) => id),
+      );
+      const points = layout.edges
+        .filter(({ edge }) => edge.sourceNodeId === family.id || edge.targetNodeId === family.id)
+        .flatMap(({ points }) => points);
+      expect(Math.max(...points.map(({ x }) => x)) - Math.min(...points.map(({ x }) => x))).toBeCloseTo(684, 8);
+    });
+    const reversed = engine.layout({
+      graph: {
+        ...graph,
+        nodes: graph.nodes.slice().reverse(),
+        edges: graph.edges.slice().reverse(),
+        components: graph.components.slice().reverse(),
+      },
+      founderGroups: founderGroups.map((group) => ({ ...group, individualIds: group.individualIds.slice().reverse() })),
+    });
+    expect(reversed).toEqual(layout);
+    expect(JSON.stringify(graph)).toBe(before);
+
+    const fourOrigins = ['국내', '대만', '호주', '출신지 미등록'].map((label, index) => ({
+      id: `origin-${index}`,
+      label,
+      individualIds: families
+        .flatMap(({ parents }) => parents)
+        .filter((_, parentIndex) => parentIndex % 4 === index)
+        .map(({ individualId }) => individualId),
+    }));
+    const fourOriginLayout = engine.layout({ graph, founderGroups: fourOrigins });
+    expect(fourOriginLayout.founderGroups?.map(({ id, label }) => [id, label])).toEqual(
+      fourOrigins.map(({ id, label }) => [id, label]),
+    );
+    expect(fourOriginLayout.founderGroups?.flatMap(({ connectors }) => connectors)).toHaveLength(20);
+    expect(fourOriginLayout.individuals.map(({ occurrenceId, x }) => ({ occurrenceId, x }))).toEqual(
+      layout.individuals.map(({ occurrenceId, x }) => ({ occurrenceId, x })),
+    );
+
+    const connectedPairs = [
+      [0, 3],
+      [3, 6],
+      [1, 4],
+      [4, 7],
+      [2, 5],
+      [5, 8],
+    ].map(([left, right], index) => {
+      const family = GraphFixture.family(`next-${index}`, 1);
+      const child = GraphFixture.individual(`grandchild-${index}`, 2);
+      return {
+        left: left!,
+        nodes: [family, child],
+        edges: [
+          GraphFixture.partner(families[left!]!.children[0]!, family, 'male'),
+          GraphFixture.partner(families[right!]!.children[1]!, family, 'female'),
+          GraphFixture.child(family, child),
+        ],
+      };
+    });
+    const connectedNodes = [...graph.nodes, ...connectedPairs.flatMap(({ nodes }) => nodes)];
+    const connectedGraph = GraphFixture.graph(
+      connectedNodes,
+      [...graph.edges, ...connectedPairs.flatMap(({ edges }) => edges)],
+      [[0, 3, 6], [1, 4, 7], [2, 5, 8], [9]].map((indexes, index) => {
+        const componentFamilies = indexes.map((familyIndex) => families[familyIndex]!);
+        return GraphFixture.component(
+          `connected-${index}`,
+          [
+            ...componentFamilies.flatMap(({ nodes }) => nodes),
+            ...connectedPairs.filter(({ left }) => indexes.includes(left)).flatMap(({ nodes }) => nodes),
+          ],
+          componentFamilies.flatMap(({ parents }) => parents.map(({ id }) => id)),
+          0,
+          indexes.length === 1 ? 1 : 2,
+        );
+      }),
+    );
+    const connected = engine.layout({ graph: connectedGraph, founderGroups });
+    expect(new Set(connected.individuals.map(({ node }) => node.id)).size).toBe(66);
+    connected.families
+      .filter(({ node }) => node.lineageDepth === 1)
+      .forEach((family) => {
+        const parents = family.partnerNodeIds.map((id) => connected.individuals.find(({ node }) => node.id === id)!);
+        expect(Math.abs(parents[0]!.x - parents[1]!.x)).toBeLessThanOrEqual(1156.000001);
+      });
+    expect(
+      connected.edges.some(({ points }) =>
+        points.slice(1).some((point, index) => {
+          const previous = points[index]!;
+          return connected.individuals.some((individual) => {
+            const left = individual.x - individual.width / 2;
+            const right = individual.x + individual.width / 2;
+            const top = individual.y - individual.height / 2;
+            const bottom = individual.y + individual.height / 2;
+            return previous.x === point.x
+              ? point.x > left &&
+                  point.x < right &&
+                  Math.max(Math.min(previous.y, point.y), top) < Math.min(Math.max(previous.y, point.y), bottom)
+              : point.y > top &&
+                  point.y < bottom &&
+                  Math.max(Math.min(previous.x, point.x), left) < Math.min(Math.max(previous.x, point.x), right);
+          });
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  test('is deterministic when graph and origin collections are reversed', () => {
+    const engine = new KinshipGraphLayoutEngine({ layoutMode: 'generations' });
+    const forward = engine.layout({ graph: REFERENCE_GRAPH, founderGroups: origins });
+    const reversed = engine.layout({
+      graph: {
+        ...REFERENCE_GRAPH,
+        nodes: REFERENCE_GRAPH.nodes.slice().reverse(),
+        edges: REFERENCE_GRAPH.edges.slice().reverse(),
+        components: REFERENCE_GRAPH.components
+          .map((component) => ({
+            ...component,
+            nodeIds: component.nodeIds.slice().reverse(),
+            rootNodeIds: component.rootNodeIds.slice().reverse(),
+          }))
+          .reverse(),
+      },
+      founderGroups: origins
+        .map((group) => ({ ...group, individualIds: group.individualIds.slice().reverse() }))
+        .reverse(),
+    });
+    expect(reversed).toEqual(forward);
+    expect(JSON.parse(JSON.stringify(forward))).toEqual(forward);
+  });
+
+  test('handles empty and single-individual views without adding origin relationships', () => {
+    const engine = new KinshipGraphLayoutEngine({ layoutMode: 'generations' });
+    expect(engine.layout({ graph: EMPTY_GRAPH }).generationRows).toEqual([]);
+    expect(() =>
+      new KinshipGraphLayoutEngine({ layoutMode: 'generations', padding: Number.MAX_VALUE }).layout({
+        graph: EMPTY_GRAPH,
+      }),
+    ).toThrow(KinshipGraphError);
+    const layout = engine.layout({
+      graph: DISCONNECTED_GRAPH,
+      founderGroups: [
+        { id: 'all', label: 'Origin', individualIds: [ISOLATED_A.individualId, ISOLATED_B.individualId] },
+      ],
+      focusId: ISOLATED_A.individualId,
+      depth: 0,
+    });
+    expect(layout.individuals).toHaveLength(1);
+    expect(layout.founderGroups?.[0]?.connectors).toHaveLength(1);
+    expect(layout.edges).toEqual([]);
+    expect(layout.families).toEqual([]);
+  });
+
+  test('counts origin cards and connectors in rendering budgets', () => {
+    const founderGroups = [
+      { id: 'a', label: 'A', individualIds: [ISOLATED_A.individualId] },
+      { id: 'b', label: 'B', individualIds: [ISOLATED_B.individualId] },
+    ];
+    [{ maxVisibleNodes: 3 }, { maxVisibleEdges: 1 }].forEach((options) => {
+      expect(() =>
+        new KinshipGraphLayoutEngine({ layoutMode: 'generations', ...options }).layout({
+          graph: DISCONNECTED_GRAPH,
+          founderGroups,
+        }),
+      ).toThrow(KinshipGraphError);
+    });
+    expect(
+      new KinshipGraphLayoutEngine({ layoutMode: 'generations', maxVisibleNodes: 4, maxVisibleEdges: 2 }).layout({
+        graph: DISCONNECTED_GRAPH,
+        founderGroups,
+      }).founderGroups,
+    ).toHaveLength(2);
+  });
+
+  test('rejects malformed, overlapping and non-founder group members including sparse arrays', () => {
+    const engine = new KinshipGraphLayoutEngine({ layoutMode: 'generations' });
+    const sparseGroups: unknown[] = [];
+    sparseGroups.length = 1;
+    const sparseMembers: unknown[] = [];
+    sparseMembers.length = 1;
+    const invalidGroups: unknown[] = [
+      null,
+      {},
+      [null],
+      sparseGroups,
+      [{ id: 'origin', label: 'Origin', individualIds: sparseMembers }],
+      [{ id: '', label: 'Origin', individualIds: [] }],
+      [{ id: 'origin', label: ' ', individualIds: [] }],
+      [{ id: 'origin', label: 'Origin', individualIds: ['missing'] }],
+      [{ id: 'origin', label: 'Origin', individualIds: [NORI.individualId] }],
+      [{ id: 'origin', label: 'Origin', individualIds: [NOA.individualId] }],
+      [{ id: 'origin', label: 'Origin', individualIds: [ROWAN.individualId, ROWAN.individualId] }],
+      [
+        { id: 'origin', label: 'Origin', individualIds: [] },
+        { id: 'origin', label: 'Other', individualIds: [] },
+      ],
+      [
+        { id: 'one', label: 'One', individualIds: [ROWAN.individualId] },
+        { id: 'two', label: 'Two', individualIds: [ROWAN.individualId] },
+      ],
+    ];
+    invalidGroups.forEach((founderGroups) => {
+      expect(() =>
+        engine.layout({ graph: REFERENCE_GRAPH, founderGroups } as Parameters<KinshipGraphLayoutEngine['layout']>[0]),
+      ).toThrow(KinshipGraphError);
+    });
+    expect(() => new KinshipGraphLayoutEngine().layout({ graph: REFERENCE_GRAPH, founderGroups: origins })).toThrow(
+      KinshipGraphError,
+    );
+    expect(() => new KinshipGraphLayoutEngine({ layoutMode: 'invalid' } as never)).toThrow(KinshipGraphError);
+  });
+});
+
 describe('KinshipGraphLayoutEngine validation and budgets', () => {
   const invalidGraphs: readonly {
     readonly name: string;

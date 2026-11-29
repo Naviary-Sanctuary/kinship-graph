@@ -1,5 +1,8 @@
 {
   "name": "kinship-graph-package-smoke",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "test:kinship": "tsc --strict --target ES2023 --lib ES2023 --module NodeNext --outDir .kinship-contract-dist kinship-contract.mts && node .kinship-contract-dist/kinship-contract.mjs"
+  }
 }
